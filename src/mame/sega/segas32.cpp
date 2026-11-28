@@ -2361,6 +2361,86 @@ segas32_analog_state::segas32_analog_state(const machine_config &mconfig, device
 }
 
 
+// Jurassic Park: gun pot response curve remapping (same approach as lghost in segas18.cpp)
+
+class segas32_jpark_state : public segas32_analog_state
+{
+public:
+	segas32_jpark_state(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+
+protected:
+	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
+
+private:
+	required_ioport_array<4> m_gun_analog;
+
+	static uint8_t scale(int val, int in_min, int in_max, int out_min, int out_max)
+	{
+		return uint8_t(out_min + (val - in_min) * (out_max - out_min) / (in_max - in_min));
+	}
+
+	ioport_value gun_x1_r();
+	ioport_value gun_y1_r();
+	ioport_value gun_x2_r();
+	ioport_value gun_y2_r();
+};
+
+DEFINE_DEVICE_TYPE(SEGA_S32_JPARK_DEVICE, segas32_jpark_state, "segas32_pcb_jpark", "Sega System 32 Jurassic Park PCB")
+
+segas32_jpark_state::segas32_jpark_state(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: segas32_analog_state(mconfig, SEGA_S32_JPARK_DEVICE, tag, owner, clock)
+	, m_gun_analog(*this, "ANALOG%u", 1U)
+{
+}
+
+void segas32_jpark_state::device_add_mconfig(machine_config &config)
+{
+	segas32_state::device_add_mconfig(config);
+
+	m_maincpu->set_addrmap(AS_PROGRAM, &segas32_jpark_state::system32_analog_map);
+
+	msm6253_device &adc(MSM6253(config, "adc", 0));
+	adc.set_input_cb<0>(FUNC(segas32_jpark_state::gun_x1_r));
+	adc.set_input_cb<1>(FUNC(segas32_jpark_state::gun_y1_r));
+	adc.set_input_cb<2>(FUNC(segas32_jpark_state::gun_x2_r));
+	adc.set_input_cb<3>(FUNC(segas32_jpark_state::gun_y2_r));
+}
+
+// P1 X: piecewise linear, breakpoint at 0x55 -> 0x90
+ioport_value segas32_jpark_state::gun_x1_r()
+{
+	uint8_t raw = m_gun_analog[0]->read();
+	if (raw >= 0x55)
+		return scale(raw, 0x55, 0xff, 0x90, 0xc1);
+	else
+		return scale(raw, 0x00, 0x55, 0x3f, 0x90);
+}
+
+// P1 Y
+ioport_value segas32_jpark_state::gun_y1_r()
+{
+	uint8_t raw = m_gun_analog[1]->read();
+	return scale(raw, 0x00, 0xff, 0x3f, 0xc1);
+}
+
+// P2 X: piecewise linear, breakpoint at 0xaa -> 0x70
+ioport_value segas32_jpark_state::gun_x2_r()
+{
+	uint8_t raw = m_gun_analog[2]->read();
+	if (raw >= 0xaa)
+		return scale(raw, 0xaa, 0xff, 0x70, 0xc1);
+	else
+		return scale(raw, 0x00, 0xaa, 0x3f, 0x70);
+}
+
+// P2 Y
+ioport_value segas32_jpark_state::gun_y2_r()
+{
+	uint8_t raw = m_gun_analog[3]->read();
+	return scale(raw, 0x00, 0xff, 0x3f, 0xc1);
+}
+
+
 
 void segas32_trackball_state::system32_trackball_map(address_map &map)
 {
@@ -2743,6 +2823,7 @@ public:
 	void sega_system32_cd(machine_config &config);
 	void sega_system32_arf(machine_config &config);
 	void sega_system32_analog(machine_config &config);
+	void sega_system32_jpark(machine_config &config);
 	void sega_system32_4p(machine_config &config);
 
 	void init_titlef();
@@ -2791,6 +2872,11 @@ void segas32_new_state::sega_system32(machine_config &config)
 void segas32_new_state::sega_system32_analog(machine_config &config)
 {
 	SEGA_S32_ANALOG_DEVICE(config, "mainpcb");
+}
+
+void segas32_new_state::sega_system32_jpark(machine_config &config)
+{
+	SEGA_S32_JPARK_DEVICE(config, "mainpcb", 0);
 }
 
 void segas32_new_state::sega_system32_track(machine_config &config)
@@ -6060,10 +6146,10 @@ GAME( 1992, ga2j,      ga2,      sega_system32_ga2,         ga2,      segas32_ne
 
 GAME( 1992, holo,      0,        sega_system32,             holo,     segas32_new_state, init_holo,     ORIENTATION_FLIP_Y, "Sega",   "Holosseum (US, Rev A)", 0 )
 
-GAME( 1993, jpark,     0,        sega_system32_analog,      jpark,    segas32_new_state, init_jpark,    ROT0, "Sega",   "Jurassic Park (World, Rev A)", 0 )  /* Released in 02.1994 */
-GAME( 1993, jparkj,    jpark,    sega_system32_analog,      jpark,    segas32_new_state, init_jpark,    ROT0, "Sega",   "Jurassic Park (Japan, Rev A, Deluxe)", 0 )
-GAME( 1993, jparkja,   jpark,    sega_system32_analog,      jpark,    segas32_new_state, init_jpark,    ROT0, "Sega",   "Jurassic Park (Japan, Deluxe)", 0 )
-GAME( 1993, jparkjc,   jpark,    sega_system32_analog,      jpark,    segas32_new_state, init_jpark,    ROT0, "Sega",   "Jurassic Park (Japan, Rev A, Conversion)", 0 )
+GAME( 1993, jpark,     0,        sega_system32_jpark,       jpark,    segas32_new_state, init_jpark,    ROT0, "Sega",   "Jurassic Park (World, Rev A)", 0 )  /* Released in 02.1994 */
+GAME( 1993, jparkj,    jpark,    sega_system32_jpark,       jpark,    segas32_new_state, init_jpark,    ROT0, "Sega",   "Jurassic Park (Japan, Rev A, Deluxe)", 0 )
+GAME( 1993, jparkja,   jpark,    sega_system32_jpark,       jpark,    segas32_new_state, init_jpark,    ROT0, "Sega",   "Jurassic Park (Japan, Deluxe)", 0 )
+GAME( 1993, jparkjc,   jpark,    sega_system32_jpark,       jpark,    segas32_new_state, init_jpark,    ROT0, "Sega",   "Jurassic Park (Japan, Rev A, Conversion)", 0 )
 
 GAME( 1992, kokoroj,   0,        sega_system32_cd,          kokoroj2, segas32_new_state, init_radr,     ROT0, "Sega",   "Soreike Kokology (Rev A)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_PRINTER ) /* uses an Audio CD (undumped, incompatible with kokoroj2) */
 GAME( 1992, kokoroja,  kokoroj,  sega_system32_cd,          kokoroj2, segas32_new_state, init_radr,     ROT0, "Sega",   "Soreike Kokology", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_PRINTER ) /* uses an Audio CD (undumped, incompatible with kokoroj2) */
