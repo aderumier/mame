@@ -6814,6 +6814,14 @@ void crszone_state::machine_start()
 	m_c435_irqnum = -1;
 	m_c451_irqnum = MIPS3_IRQ3;
 	m_c450_irqnum = MIPS3_IRQ4;
+
+	// The main CPU waits for the sub-CPU in a loop reading the communication
+	// RAM (C416), about 95,000 reads a frame (801E9458-801E94B8, flags at
+	// $14403020 and $14403078, kseg1). It is plain RAM on this side (the
+	// sub-CPU reads and writes the same words through sharedram_sub_r/w), so
+	// the recompiler reads it directly instead of through the memory system:
+	// the same values and timing, without a handler call per read.
+	m_maincpu->add_fastram(0x14400000, 0x1440ffff, false, m_shared_ram.target());
 }
 
 void namcos23_state::machine_reset()
