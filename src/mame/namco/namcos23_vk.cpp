@@ -97,7 +97,14 @@ struct namcos23_vk::impl : vk3d_context
 	buffer tiles;
 	buffer data;
 	buffer host;
-	buffer readback;
+	// read-back without a shared texture (Linux): two host copies of the
+	// image, the display reads the previous frame's in place while the GPU
+	// draws the next one into the other (one frame behind, as the board's
+	// own frame buffer), so the emulation never waits for the GPU
+	buffer readback[2];
+	bitmap_rgb32 readback_view[2];
+	int readback_next = 0;            // the one this frame's image goes into
+	bool readback_filled[2]{};        // holds a finished frame
 	bool busy = false;
 	bool failed = false;      // the GPU stopped working
 
@@ -139,7 +146,8 @@ namcos23_vk::impl::~impl()
 		destroy_buffer(tiles);
 		destroy_buffer(data);
 		destroy_buffer(host);
-		destroy_buffer(readback);
+		for (buffer &rb : readback)
+			destroy_buffer(rb);
 		for (VkPipeline p : { poly_pipeline, mix_pipeline })
 			if (p)
 				vkDestroyPipeline(device, p, nullptr);
@@ -265,11 +273,14 @@ bool namcos23_vk::impl::init(int w, int h, u8 const *texel_data, size_t texel_by
 	// frame buffers
 	if (!create_image(scene, width, height, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
 			!create_image(display, width, height, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
-			!create_buffer(readback, VkDeviceSize(width) * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
+			!create_buffer(readback[0], VkDeviceSize(width) * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) ||
+			!create_buffer(readback[1], VkDeviceSize(width) * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
 	{
 		error = "frame buffer allocation failed";
 		return false;
 	}
+	for (int i = 0; i < 2; i++)
+		readback_view[i].wrap(reinterpret_cast<u32 *>(readback[i].mapped), width, height, width);
 	for (int target = 0; target < 2; target++)
 	{
 		VkFramebufferCreateInfo info{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
@@ -626,7 +637,7 @@ bool namcos23_vk::end_frame(pen_t const *palette, u32 colors, u16 const *text, t
 		VkBufferImageCopy copy{};
 		copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 		copy.imageExtent = { u32(s.width), u32(s.height), 1 };
-		s.vkCmdCopyImageToBuffer(cmd, s.display.handle, VK_IMAGE_LAYOUT_GENERAL, s.readback.handle, 1, &copy);
+		s.vkCmdCopyImageToBuffer(cmd, s.display.handle, VK_IMAGE_LAYOUT_GENERAL, s.readback[s.readback_next].handle, 1, &copy);
 		VkMemoryBarrier host_read{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		host_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		host_read.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -650,23 +661,38 @@ bool namcos23_vk::end_frame(pen_t const *palette, u32 colors, u16 const *text, t
 		return true;
 	}
 
-	// read back now: the frame is in the output's own bitmap
+	// show the previous frame, finished by the GPU: s.wait() at the top of
+	// this call waited for it, and the GPU had a whole emulated frame to draw
+	// it, so this does not stall; this frame's image is shown by the next call
+	int const current = s.readback_next;
+	int const previous = current ^ 1;
+	s.readback_next = previous;
+	s.readback_filled[current] = true;
+	if (s.readback_filled[previous])
+	{
+		if (!s.readback[previous].coherent)
+		{
+			VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+			range.memory = s.readback[previous].memory;
+			range.size = VK_WHOLE_SIZE;
+			s.vkInvalidateMappedMemoryRanges(s.device, 1, &range);
+		}
+		output.use_frame(s.readback_view[previous]);
+		return true;
+	}
+
+	// the very first frame: nothing finished yet, wait for this one
 	s.wait();
 	if (s.failed)
 		return false;
-	if (!s.readback.coherent)
+	if (!s.readback[current].coherent)
 	{
 		VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
-		range.memory = s.readback.memory;
+		range.memory = s.readback[current].memory;
 		range.size = VK_WHOLE_SIZE;
 		s.vkInvalidateMappedMemoryRanges(s.device, 1, &range);
 	}
-	bitmap_rgb32 &frame = output.frame_bitmap();
-	rectangle area = shown;
-	area &= rectangle(0, std::min(s.width, frame.width()) - 1, 0, std::min(s.height, frame.height()) - 1);
-	u32 const *const base = reinterpret_cast<u32 const *>(s.readback.mapped);
-	for (int y = area.top(); y <= area.bottom(); y++)
-		std::memcpy(&frame.pix(y, area.left()), base + size_t(y) * s.width + area.left(), size_t(area.width()) * 4);
+	output.use_frame(s.readback_view[current]);
 	return true;
 }
 
