@@ -32,7 +32,9 @@ public:
 		m_spriteext(*this,"spriteext"),
 		m_z80bank(*this,"z80bank"),
 		m_io_system(*this,"SYSTEM"),
-		m_io_service(*this,"SERVICE")
+		m_io_service(*this,"SERVICE"),
+		m_gun_x(*this, "GUN%uX", 1U),
+		m_gun_y(*this, "GUN%uY", 1U)
 	{ }
 
 	void opwolf3(machine_config &config);
@@ -107,6 +109,13 @@ private:
 	void update_sprites_active_area();
 
 	INTERRUPT_GEN_MEMBER(interrupt);
+
+	optional_ioport_array<2> m_gun_x;
+	optional_ioport_array<2> m_gun_y;
+	ioport_value opwolf3_gun_x_r(int player);
+	ioport_value opwolf3_gun_y_r(int player);
+	template <int N> ioport_value opwolf3_gun_x_cb() { return opwolf3_gun_x_r(N); }
+	template <int N> ioport_value opwolf3_gun_y_cb() { return opwolf3_gun_y_r(N); }
 
 	void opwolf3_map(address_map &map) ATTR_COLD;
 	void slapshot_map(address_map &map) ATTR_COLD;

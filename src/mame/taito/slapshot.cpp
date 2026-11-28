@@ -349,16 +349,16 @@ static INPUT_PORTS_START( opwolf3 )
 	PORT_SERVICE_NO_TOGGLE(0x10, IP_ACTIVE_LOW)
 
 	PORT_START("GUN1X")
-	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_MINMAX(0x10,0xf0) PORT_SENSITIVITY(30) PORT_KEYDELTA(20) PORT_REVERSE PORT_PLAYER(1)
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_X ) PORT_CROSSHAIR(X, -1.0, 0.0, 0) PORT_SENSITIVITY(30) PORT_KEYDELTA(20) PORT_CENTERDELTA(0) PORT_REVERSE PORT_PLAYER(1)
 
 	PORT_START("GUN1Y")
-	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x10,0xf0) PORT_SENSITIVITY(30) PORT_KEYDELTA(20) PORT_PLAYER(1)
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_SENSITIVITY(30) PORT_KEYDELTA(20) PORT_CENTERDELTA(0) PORT_PLAYER(1)
 
 	PORT_START("GUN2X")
-	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_MINMAX(0x10,0xf0) PORT_SENSITIVITY(30) PORT_KEYDELTA(20) PORT_REVERSE PORT_PLAYER(2)
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_X ) PORT_CROSSHAIR(X, -1.0, 0.0, 0) PORT_SENSITIVITY(30) PORT_KEYDELTA(20) PORT_CENTERDELTA(0) PORT_REVERSE PORT_PLAYER(2)
 
 	PORT_START("GUN2Y")
-	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x10,0xf0) PORT_SENSITIVITY(30) PORT_KEYDELTA(20) PORT_PLAYER(2)
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_SENSITIVITY(30) PORT_KEYDELTA(20) PORT_CENTERDELTA(0) PORT_PLAYER(2)
 INPUT_PORTS_END
 
 /***********************************************************
@@ -453,6 +453,20 @@ void slapshot_state::slapshot(machine_config &config)
 	m_tc0140syt->reset_callback().set_inputline("audiocpu", INPUT_LINE_RESET);
 }
 
+// opwolf3: gun pot response curve remapping (same approach as lghost in segas18.cpp)
+
+ioport_value slapshot_state::opwolf3_gun_x_r(int player)
+{
+	uint8_t raw = m_gun_x[player].found() ? uint8_t(m_gun_x[player]->read()) : 0x80;
+	return 0x05 + raw * 160 / 255;
+}
+
+ioport_value slapshot_state::opwolf3_gun_y_r(int player)
+{
+	uint8_t raw = m_gun_y[player].found() ? uint8_t(m_gun_y[player]->read()) : 0x80;
+	return 0x08 + raw * 111 / 255;
+}
+
 void slapshot_state::opwolf3(machine_config &config)
 {
 	/* basic machine hardware */
@@ -467,10 +481,10 @@ void slapshot_state::opwolf3(machine_config &config)
 
 	adc0809_device &adc(ADC0809(config, "adc", 500000)); // unknown clock
 	adc.eoc_ff_callback().set_inputline("maincpu", 3);
-	adc.in_callback<0>().set_ioport("GUN1X");
-	adc.in_callback<1>().set_ioport("GUN1Y");
-	adc.in_callback<2>().set_ioport("GUN2X");
-	adc.in_callback<3>().set_ioport("GUN2Y");
+	adc.in_callback<0>().set(FUNC(slapshot_state::opwolf3_gun_x_cb<0>));
+	adc.in_callback<1>().set(FUNC(slapshot_state::opwolf3_gun_y_cb<0>));
+	adc.in_callback<2>().set(FUNC(slapshot_state::opwolf3_gun_x_cb<1>));
+	adc.in_callback<3>().set(FUNC(slapshot_state::opwolf3_gun_y_cb<1>));
 
 	TC0640FIO(config, m_tc0640fio);
 	m_tc0640fio->read_1_callback().set_ioport("COINS");
