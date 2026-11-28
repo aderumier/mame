@@ -45,7 +45,7 @@ constexpr VkFormat FORMAT = VK_FORMAT_B8G8R8A8_UNORM;
 constexpr VkExternalMemoryHandleTypeFlagBits HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 #endif
 constexpr size_t MIN_TARGETS = 3;
-constexpr size_t MAX_TARGETS = 5;
+constexpr size_t MAX_TARGETS = 8;     // bgfx on its own thread draws a frame later
 
 } // anonymous namespace
 

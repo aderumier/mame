@@ -370,15 +370,26 @@ bool video_bgfx::init_bgfx_library(osd_window &window)
 	else
 		osd_printf_warning("Unknown BGFX backend type '%s', going with auto-detection.\n", backend);
 
-	// -hires3d: bgfx draws on this thread instead of its own, so that the
-	// frames of the GPU renderers can be shared with it (its Direct3D 11
-	// device is single-threaded, and the textures are made and tracked from
-	// the emulation); bgfx remembers this, so it is kept for the next starts
-	static bool s_single_threaded = false;
-	if ((window.machine().options().int_value(OPTION_HIRES3D) > 1) && m_options->bgfx_hires3d_share())
-		s_single_threaded = true;
-	if (s_single_threaded)
+	// -hires3d: the frames of the GPU renderers are shared with bgfx. On
+	// Vulkan (not Windows) bgfx renders on a thread of ours, which also does
+	// the sink's render-thread work; otherwise bgfx draws on this thread
+	// instead of its own (its Direct3D 11 device or OpenGL context is
+	// single-threaded, and the textures are made and tracked from the
+	// emulation). bgfx remembers the choice, so it is kept for the next starts.
+	enum { BGFX_OWN_THREAD, BGFX_SINGLE_THREADED, BGFX_MAME_RENDER_THREAD };
+	static int s_threading = BGFX_OWN_THREAD;
+	bool const share = (window.machine().options().int_value(OPTION_HIRES3D) > 1) && m_options->bgfx_hires3d_share();
+#if defined(_WIN32)
+	bool const render_thread_ok = false;
+#else
+	bool const render_thread_ok = (init.type == bgfx::RendererType::Vulkan);
+#endif
+	if (share && (s_threading == BGFX_OWN_THREAD))
+		s_threading = render_thread_ok ? BGFX_MAME_RENDER_THREAD : BGFX_SINGLE_THREADED;
+	if (s_threading == BGFX_SINGLE_THREADED)
 		bgfx::renderFrame();
+	else if (s_threading == BGFX_MAME_RENDER_THREAD)
+		bgfx_shared_textures::start_render_thread();
 
 	if (!bgfx::init(init))
 		return false;
@@ -398,8 +409,8 @@ bool video_bgfx::init_bgfx_library(osd_window &window)
 	imguiCreate();
 
 	// -hires3d: the GPU renderers can hand their frames over without read-back
-	if (s_single_threaded && m_options->bgfx_hires3d_share())
-		bgfx_shared_textures::start();
+	if ((s_threading != BGFX_OWN_THREAD) && m_options->bgfx_hires3d_share())
+		bgfx_shared_textures::start(s_threading == BGFX_MAME_RENDER_THREAD);
 
 	return true;
 }

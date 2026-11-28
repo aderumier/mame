@@ -36,12 +36,19 @@ public:
 	// OpenGL or Vulkan able to import memory)
 	static bgfx_shared_textures *instance();
 
-	// start once bgfx is initialized single-threaded (registers the sink with
-	// hires3d_output: the textures are made and tracked from the emulation
-	// thread, which must be bgfx's render thread), stop before bgfx shuts
-	// down
-	static void start();
+	// start once bgfx is initialized (registers the sink with hires3d_output:
+	// the textures are made and tracked from the emulation thread), stop
+	// before bgfx shuts down. Single-threaded, the emulation thread is bgfx's
+	// render thread too; with render_thread, bgfx renders on the thread
+	// start_render_thread() made (Vulkan only), which also does the sink's
+	// work that has to happen on the render thread.
+	static void start(bool render_thread = false);
 	static void stop();
+
+	// make bgfx's render thread before bgfx::init (once for the process:
+	// bgfx keeps the choice), and whether it runs
+	static void start_render_thread();
+	static bool render_thread_running();
 
 	// around bgfx::frame(): the textures made since the previous frame can
 	// be drawn after it, the ones drawn in it are tracked
