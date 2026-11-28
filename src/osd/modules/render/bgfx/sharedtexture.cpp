@@ -41,6 +41,8 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <type_traits>
+#define VK_NO_PROTOTYPES
+#include "khronos/vulkan-local/vulkan.h"
 #endif
 
 
@@ -483,7 +485,7 @@ public:
 		return true;
 	}
 
-	virtual int import(int width, int height, int fd, u64 size) override
+	virtual int import(int width, int height, int fd, u64 size, u32 memory_type) override
 	{
 		if ((width <= 0) || (height <= 0) || (width > 16384) || (height > 16384))
 		{
@@ -680,6 +682,368 @@ private:
 
 std::unique_ptr<shared_gl> s_gl;
 
+
+// Vulkan: the memory of each frame image is imported in bgfx's own device
+// (VK_KHR_external_memory_fd, enabled by bgfx where supported) as a BGRA8
+// image, and bgfx's texture is overridden with it (bgfx keeps it in
+// VK_IMAGE_LAYOUT_GENERAL).  bgfx waits for its command buffers before it
+// reuses them, at most BGFX_CONFIG_MAX_FRAME_LATENCY frames later: the draws
+// of a frame are done once that many more frames went through bgfx, which
+// tells when a texture can be written again or its image freed.  bgfx
+// samples the image in VK_IMAGE_LAYOUT_GENERAL with no ownership transfer:
+// the GPU renderer's batch is done (waited for on the CPU) before bgfx
+// submits the draws.
+
+class shared_vulkan : public bgfx_shared_textures, public hires3d_gpu_sink
+{
+public:
+	// nullptr when bgfx's device cannot import memory
+	static std::unique_ptr<shared_vulkan> create()
+	{
+		VkDevice const device = reinterpret_cast<VkDevice>(bgfx::getInternalData()->context);
+		void *const library = device ? dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL) : nullptr;
+		if (!library)
+			return nullptr;
+		std::unique_ptr<shared_vulkan> result(new shared_vulkan(library, device));
+		if (!result->load() || !result->find_uuid())
+			return nullptr;
+		return result;
+	}
+
+	virtual ~shared_vulkan()
+	{
+		if (vkDeviceWaitIdle)
+			vkDeviceWaitIdle(m_device);
+		for (auto &item : m_entries)
+			release(item.second, true);
+		for (dead const &d : m_dead)
+			free_image(d.image, d.memory);
+		dlclose(m_library);
+	}
+
+	// hires3d_gpu_sink
+	virtual void adapter_luid(u8 *luid) const override
+	{
+		std::memset(luid, 0, 8);
+	}
+
+	virtual int create(int width, int height, void *&handle) override
+	{
+		// textures come from import() here
+		handle = nullptr;
+		return 0;
+	}
+
+	virtual bool device_uuid(u8 *uuid) const override
+	{
+		std::memcpy(uuid, m_uuid, sizeof(m_uuid));
+		return true;
+	}
+
+	virtual bool import_bgra() const override
+	{
+		return true;
+	}
+
+	virtual int import(int width, int height, int fd, u64 size, u32 memory_type) override
+	{
+		if ((width <= 0) || (height <= 0) || (width > 16384) || (height > 16384))
+		{
+			close(fd);
+			return 0;
+		}
+
+		// the same image as the GPU renderer's, over its memory
+		entry e;
+		VkExternalMemoryImageCreateInfo external{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+		external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+		VkImageCreateInfo info{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+		info.pNext = &external;
+		info.imageType = VK_IMAGE_TYPE_2D;
+		info.format = VK_FORMAT_B8G8R8A8_UNORM;
+		info.extent = { u32(width), u32(height), 1 };
+		info.mipLevels = 1;
+		info.arrayLayers = 1;
+		info.samples = VK_SAMPLE_COUNT_1_BIT;
+		info.tiling = VK_IMAGE_TILING_OPTIMAL;
+		info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+		info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		if (vkCreateImage(m_device, &info, nullptr, &e.image) != VK_SUCCESS)
+		{
+			close(fd);
+			return 0;
+		}
+		VkMemoryRequirements requirements;
+		vkGetImageMemoryRequirements(m_device, e.image, &requirements);
+		VkMemoryDedicatedAllocateInfo dedicated{ VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+		dedicated.image = e.image;
+		VkImportMemoryFdInfoKHR imported{ VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR };
+		imported.pNext = &dedicated;
+		imported.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+		imported.fd = fd;
+		VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		alloc.pNext = &imported;
+		alloc.allocationSize = std::max<VkDeviceSize>(size, requirements.size);
+		alloc.memoryTypeIndex = memory_type;
+		if (!(requirements.memoryTypeBits & (1U << memory_type)) || (vkAllocateMemory(m_device, &alloc, nullptr, &e.memory) != VK_SUCCESS))
+		{
+			// the descriptor is only taken by a successful import
+			close(fd);
+			free_image(e.image, VK_NULL_HANDLE);
+			return 0;
+		}
+		if (vkBindImageMemory(m_device, e.image, e.memory, 0) != VK_SUCCESS)
+		{
+			free_image(e.image, e.memory);
+			return 0;
+		}
+
+		// bgfx makes its texture at the next frame, and it is overridden then
+		uint64_t const flags = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
+		e.bgfx = bgfx::createTexture2D(uint16_t(width), uint16_t(height), false, 1, bgfx::TextureFormat::BGRA8, flags);
+		e.width = uint16_t(width);
+		e.height = uint16_t(height);
+		int const id = m_next_id++;
+		m_entries.emplace(id, e);
+		return id;
+	}
+
+	virtual bool ready(int id) const override
+	{
+		auto const found = m_entries.find(id);
+		return (found != m_entries.end()) && found->second.ready;
+	}
+
+	virtual void written(int id) override
+	{
+		auto const found = m_entries.find(id);
+		if (found != m_entries.end())
+			found->second.drawable = true;
+	}
+
+	virtual bool idle(int id, bool wait) override
+	{
+		// the GPU renderer writes the texture again: it is not drawable
+		// until written(), and the draws that used it must be done
+		auto const found = m_entries.find(id);
+		if (found == m_entries.end())
+			return true;
+		entry &e = found->second;
+		if (!done(e.drawn_frame))
+		{
+			if (!wait)
+				return false;
+			vkDeviceWaitIdle(m_device);
+			m_waited = m_frame;
+		}
+		e.drawable = false;
+		return true;
+	}
+
+	virtual void destroy(int id) override
+	{
+		auto const found = m_entries.find(id);
+		if (found == m_entries.end())
+			return;
+		release(found->second, false);
+		m_entries.erase(found);
+	}
+
+	// bgfx_shared_textures
+	virtual void before_frame() override
+	{
+		for (auto &item : m_entries)
+		{
+			entry &e = item.second;
+			if (!e.ready && bgfx::isValid(e.bgfx) && bgfx::overrideInternal(e.bgfx, uintptr_t(e.image)))
+				e.ready = true;
+		}
+	}
+
+	virtual void after_frame() override
+	{
+		// every frame counts: bgfx waits for them in turn
+		m_frame++;
+		for (auto &item : m_entries)
+		{
+			entry &e = item.second;
+			if (e.drawn)
+				e.drawn_frame = m_frame;
+			e.drawn = false;
+		}
+
+		// the images bgfx can no longer use
+		m_dead.erase(std::remove_if(m_dead.begin(), m_dead.end(), [this] (dead const &d)
+		{
+			if (!done(d.frame))
+				return false;
+			free_image(d.image, d.memory);
+			return true;
+		}), m_dead.end());
+	}
+
+	virtual bgfx_texture_handle_provider *provider(int id, uint16_t width, uint16_t height, uint16_t rowpixels) override
+	{
+		auto const found = m_entries.find(id);
+		if (found == m_entries.end())
+			return nullptr;
+		entry &e = found->second;
+		if (!e.ready || !e.drawable || (e.width != rowpixels) || (e.height != height) || (width > rowpixels))
+			return nullptr;
+		e.provider.m_handle = e.bgfx;
+		e.provider.m_width = width;
+		e.provider.m_height = height;
+		e.provider.m_rowpixels = rowpixels;
+		e.drawn = true;
+		return &e.provider;
+	}
+
+private:
+	struct entry
+	{
+		VkImage image = VK_NULL_HANDLE;
+		VkDeviceMemory memory = VK_NULL_HANDLE;
+		bgfx::TextureHandle bgfx = BGFX_INVALID_HANDLE;
+		uint16_t width = 0;
+		uint16_t height = 0;
+		bool ready = false;     // the bgfx texture is overridden
+		bool drawable = false;  // holds a frame the GPU renderer wrote
+		bool drawn = false;     // drawn in the frame being built
+		u64 drawn_frame = 0;    // last frame that drew it, 0 if none
+		shared_provider provider;
+	};
+
+	// an image freed once bgfx is done with frame
+	struct dead
+	{
+		VkImage image;
+		VkDeviceMemory memory;
+		u64 frame;
+	};
+
+	// frames bgfx keeps in flight (BGFX_CONFIG_MAX_FRAME_LATENCY in bgfx's
+	// config.h, the most it allows), plus the one being built
+	static constexpr u64 LATENCY = 3 + 1;
+
+	shared_vulkan(void *library, VkDevice device) : m_library(library), m_device(device) { }
+
+	bool load()
+	{
+		auto const get_device_proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(m_library, "vkGetDeviceProcAddr"));
+		if (!get_device_proc)
+			return false;
+		bool ok = true;
+		auto const get = [this, get_device_proc, &ok] (auto &function, char const *name)
+		{
+			function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(get_device_proc(m_device, name));
+			ok = ok && function;
+		};
+		get(vkCreateImage, "vkCreateImage");
+		get(vkDestroyImage, "vkDestroyImage");
+		get(vkGetImageMemoryRequirements, "vkGetImageMemoryRequirements");
+		get(vkAllocateMemory, "vkAllocateMemory");
+		get(vkFreeMemory, "vkFreeMemory");
+		get(vkBindImageMemory, "vkBindImageMemory");
+		get(vkDeviceWaitIdle, "vkDeviceWaitIdle");
+		// only there when bgfx enabled VK_KHR_external_memory_fd
+		PFN_vkVoidFunction const get_fd = get_device_proc(m_device, "vkGetMemoryFdKHR");
+		return ok && get_fd;
+	}
+
+	// the UUID of the GPU bgfx draws on: the one with its vendor and device
+	// IDs (two identical GPUs are told apart by the import failing)
+	bool find_uuid()
+	{
+		auto const get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(m_library, "vkGetInstanceProcAddr"));
+		auto const create_instance = get_instance_proc ? reinterpret_cast<PFN_vkCreateInstance>(get_instance_proc(nullptr, "vkCreateInstance")) : nullptr;
+		if (!create_instance)
+			return false;
+		VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
+		app.pApplicationName = "mame3d";
+		app.apiVersion = VK_API_VERSION_1_1;
+		VkInstanceCreateInfo info{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+		info.pApplicationInfo = &app;
+		VkInstance instance = VK_NULL_HANDLE;
+		if (create_instance(&info, nullptr, &instance) != VK_SUCCESS)
+			return false;
+		auto const destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(get_instance_proc(instance, "vkDestroyInstance"));
+		auto const enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get_instance_proc(instance, "vkEnumeratePhysicalDevices"));
+		auto const properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(get_instance_proc(instance, "vkGetPhysicalDeviceProperties2"));
+		bool found = false;
+		if (enumerate && properties2)
+		{
+			bgfx::Caps const *const caps = bgfx::getCaps();
+			u32 count = 0;
+			enumerate(instance, &count, nullptr);
+			std::vector<VkPhysicalDevice> devices(count);
+			enumerate(instance, &count, devices.data());
+			for (VkPhysicalDevice physical : devices)
+			{
+				VkPhysicalDeviceIDProperties id{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+				VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+				properties.pNext = &id;
+				properties2(physical, &properties);
+				if ((properties.properties.vendorID == caps->vendorId) && (properties.properties.deviceID == caps->deviceId))
+				{
+					std::memcpy(m_uuid, id.deviceUUID, sizeof(m_uuid));
+					found = true;
+					break;
+				}
+			}
+		}
+		if (destroy_instance)
+			destroy_instance(instance, nullptr);
+		return found;
+	}
+
+	// true once bgfx is done with the draws of frame
+	bool done(u64 frame) const
+	{
+		return !frame || (m_frame >= frame + LATENCY) || (m_waited >= frame);
+	}
+
+	void free_image(VkImage image, VkDeviceMemory memory)
+	{
+		if (image)
+			vkDestroyImage(m_device, image, nullptr);
+		if (memory)
+			vkFreeMemory(m_device, memory, nullptr);
+	}
+
+	void release(entry &e, bool now)
+	{
+		// bgfx only forgets the image (shared, it does not free it) when its
+		// own texture is destroyed, at the next frame; frames still in flight
+		// may sample it
+		if (bgfx::isValid(e.bgfx))
+			bgfx::destroy(e.bgfx);
+		if (now)
+			free_image(e.image, e.memory);
+		else if (e.image || e.memory)
+			m_dead.push_back(dead{ e.image, e.memory, m_frame + 1 });
+		e = entry();
+	}
+
+	void *m_library;
+	VkDevice m_device;
+	PFN_vkCreateImage vkCreateImage = nullptr;
+	PFN_vkDestroyImage vkDestroyImage = nullptr;
+	PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements = nullptr;
+	PFN_vkAllocateMemory vkAllocateMemory = nullptr;
+	PFN_vkFreeMemory vkFreeMemory = nullptr;
+	PFN_vkBindImageMemory vkBindImageMemory = nullptr;
+	PFN_vkDeviceWaitIdle vkDeviceWaitIdle = nullptr;
+	u8 m_uuid[16]{};
+	std::map<int, entry> m_entries;
+	std::vector<dead> m_dead;
+	int m_next_id = 1;
+	u64 m_frame = 0;               // frames that went through bgfx
+	u64 m_waited = 0;              // the device was idle after this frame
+};
+
+std::unique_ptr<shared_vulkan> s_vulkan;
+
 #endif // defined(_WIN32)
 
 } // anonymous namespace
@@ -719,6 +1083,18 @@ void bgfx_shared_textures::start()
 		else
 			osd_printf_verbose("BGFX: OpenGL cannot import the GPU renderers' memory (GL_EXT_memory_object_fd), frames are read back\n");
 	}
+	else if (bgfx::getRendererType() == bgfx::RendererType::Vulkan)
+	{
+		s_vulkan = shared_vulkan::create();
+		if (s_vulkan)
+		{
+			s_instance = s_vulkan.get();
+			hires3d_output::set_gpu_sink(s_vulkan.get());
+			osd_printf_verbose("BGFX: frames of the GPU renderers can be drawn without read-back (Vulkan)\n");
+		}
+		else
+			osd_printf_verbose("BGFX: Vulkan cannot import the GPU renderers' memory (VK_KHR_external_memory_fd), frames are read back\n");
+	}
 #endif
 }
 
@@ -733,11 +1109,12 @@ void bgfx_shared_textures::stop()
 		s_d3d11.reset();
 	}
 #else
-	if (s_gl)
+	if (s_gl || s_vulkan)
 	{
 		hires3d_output::set_gpu_sink(nullptr);
 		s_instance = nullptr;
 		s_gl.reset();
+		s_vulkan.reset();
 	}
 #endif
 }

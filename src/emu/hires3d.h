@@ -17,7 +17,7 @@
 
     A GPU renderer can also leave the frame on the GPU: when the OSD
     renderer registers a hires3d_gpu_sink (bgfx on Direct3D 11, or on
-    OpenGL with GL_EXT_memory_object_fd elsewhere), the GPU
+    OpenGL or Vulkan elsewhere), the GPU
     renderer copies the frame into a texture of the sink instead of
     reading it back, and the OSD renderer draws that texture.  The bitmap
     is then only filled when the CPU needs the frame (snapshots and
@@ -81,16 +81,20 @@ public:
 	virtual void destroy(int id) = 0;
 
 	// the other way, where the OSD renderer cannot make shareable textures
-	// (OpenGL): the GPU renderer exports the memory of an RGBA8 image and
+	// (OpenGL, Vulkan): the GPU renderer exports the memory of an image and
 	// the sink imports it.  device_uuid() gives the UUID of the GPU that
 	// draws (16 bytes), false when the sink only works with create();
-	// import() makes a texture of width x height pixels over the memory
-	// (size bytes, a dedicated allocation, optimal tiling) exported as the
-	// file descriptor fd, which it owns from then on (closed on failure);
-	// it returns the texture's id (above 0), or 0.  The image holds BGRA
-	// pixels in its RGBA channels: the texture swaps red and blue.
+	// import_bgra() tells the image format: BGRA8 (true), or RGBA8 holding
+	// BGRA pixels, the texture then swapping red and blue (OpenGL has no
+	// BGRA8 for external memory); import() makes a texture of width x
+	// height pixels over the memory (size bytes of memory type
+	// memory_type, a dedicated allocation, optimal tiling, the image usable
+	// for transfers and sampling) exported as the file descriptor fd, which
+	// it owns from then on (closed on failure); it returns the texture's id
+	// (above 0), or 0.
 	virtual bool device_uuid(u8 *uuid) const { return false; }
-	virtual int import(int width, int height, int fd, u64 size) { return 0; }
+	virtual bool import_bgra() const { return false; }
+	virtual int import(int width, int height, int fd, u64 size, u32 memory_type) { return 0; }
 };
 
 

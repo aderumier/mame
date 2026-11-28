@@ -10,9 +10,9 @@
     shared through NT handles, imported as dedicated Vulkan memory.
     Elsewhere the way is reversed: each texture is a Vulkan image in
     dedicated memory exported as a file descriptor, which the sink
-    imports in OpenGL (GL_EXT_memory_object_fd); it is RGBA8, the only
-    format both share, and holds the BGRA frame as is (the texture swaps
-    red and blue).  Ownership
+    imports in OpenGL (GL_EXT_memory_object_fd) or in its own Vulkan
+    device; for OpenGL it is RGBA8, the only format both share, holding
+    the BGRA frame as is (the texture swaps red and blue).  Ownership
     goes to the external queue family once a frame is copied, and comes
     back when the next one is; the OSD renderer draws a texture after the
     renderer waited for its batch (hires3d ready callback), and acquire()
@@ -40,8 +40,8 @@ namespace {
 #if defined(_WIN32)
 constexpr VkFormat FORMAT = VK_FORMAT_B8G8R8A8_UNORM;
 #else
-// what OpenGL imports (GL_RGBA8); the frames are copied in as they are
-constexpr VkFormat FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
+// the frames are copied in as they are: BGRA8 for a Vulkan sink, RGBA8 for
+// OpenGL (GL_RGBA8, the texture swaps red and blue)
 constexpr VkExternalMemoryHandleTypeFlagBits HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 #endif
 constexpr size_t MIN_TARGETS = 3;
@@ -144,12 +144,13 @@ bool vk3d_share::supported(hires3d_gpu_sink &sink)
 		return false;
 	}
 
-	// an RGBA8 image whose memory can be exported as a file descriptor
+	// an image whose memory can be exported as a file descriptor
+	m_format = sink.import_bgra() ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
 	VkPhysicalDeviceExternalImageFormatInfo external{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
 	external.handleType = HANDLE_TYPE;
 	VkPhysicalDeviceImageFormatInfo2 info{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2 };
 	info.pNext = &external;
-	info.format = FORMAT;
+	info.format = m_format;
 	info.type = VK_IMAGE_TYPE_2D;
 	info.tiling = VK_IMAGE_TILING_OPTIMAL;
 	info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -162,7 +163,7 @@ bool vk3d_share::supported(hires3d_gpu_sink &sink)
 		osd_printf_verbose("vk3d_share: %s cannot export images to the display, frames are read back\n", m_context.name);
 		return false;
 	}
-	osd_printf_verbose("vk3d_share: frames handed to the display on %s without read-back (OpenGL)\n", m_context.name);
+	osd_printf_verbose("vk3d_share: frames handed to the display on %s without read-back (exported memory)\n", m_context.name);
 	return true;
 #endif
 }
@@ -251,7 +252,7 @@ bool vk3d_share::create_target(hires3d_gpu_sink &sink)
 	VkImageCreateInfo info{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	info.pNext = &external;
 	info.imageType = VK_IMAGE_TYPE_2D;
-	info.format = FORMAT;
+	info.format = m_format;
 	info.extent = { u32(width), u32(height), 1 };
 	info.mipLevels = 1;
 	info.arrayLayers = 1;
@@ -262,13 +263,14 @@ bool vk3d_share::create_target(hires3d_gpu_sink &sink)
 	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	int fd = -1;
 	VkDeviceSize size = 0;
+	int type = -1;
 	bool ok = (m_context.vkCreateImage(m_context.device, &info, nullptr, &t->image) == VK_SUCCESS);
 	if (ok)
 	{
 		VkMemoryRequirements requirements;
 		m_context.vkGetImageMemoryRequirements(m_context.device, t->image, &requirements);
 		size = requirements.size;
-		int const type = m_context.find_memory(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		type = m_context.find_memory(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 		VkMemoryDedicatedAllocateInfo dedicated{ VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
 		dedicated.image = t->image;
 		VkExportMemoryAllocateInfo exported{ VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
@@ -293,7 +295,7 @@ bool vk3d_share::create_target(hires3d_gpu_sink &sink)
 	if (ok)
 	{
 		// the sink owns the descriptor from here, even when it fails
-		t->id = sink.import(width, height, fd, u64(size));
+		t->id = sink.import(width, height, fd, u64(size), u32(type));
 		fd = -1;
 		ok = (t->id != 0);
 	}

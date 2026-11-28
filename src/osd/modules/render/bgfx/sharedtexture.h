@@ -8,9 +8,10 @@
 //  With -hires3d, a GPU renderer of the emulation can copy its
 //  frames into textures of the bgfx renderer instead of reading
 //  them back: on Direct3D 11, the textures are shared through
-//  NT handles, and on OpenGL elsewhere the GPU renderers' images
-//  are imported (GL_EXT_memory_object_fd); they are drawn like
-//  the screen textures.
+//  NT handles, and on OpenGL or Vulkan elsewhere the GPU
+//  renderers' images are imported (GL_EXT_memory_object_fd,
+//  VK_KHR_external_memory_fd); they are drawn like the screen
+//  textures.
 //
 //============================================================
 
@@ -32,7 +33,7 @@ public:
 	virtual ~bgfx_shared_textures() = default;
 
 	// the textures of the running bgfx library, or nullptr (Direct3D 11, or
-	// OpenGL with GL_EXT_memory_object_fd)
+	// OpenGL or Vulkan able to import memory)
 	static bgfx_shared_textures *instance();
 
 	// start once bgfx is initialized single-threaded (registers the sink with

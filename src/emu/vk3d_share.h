@@ -78,6 +78,7 @@ private:
 	hires3d_gpu_sink *m_sink = nullptr;      // the sink the textures belong to
 	int m_supported = -1;                    // sharing works with it (-1: not checked)
 	rectangle m_shown;                       // shown area of the textures
+	VkFormat m_format = VK_FORMAT_B8G8R8A8_UNORM; // of the textures (exported to the sink, not on Windows)
 	std::vector<std::unique_ptr<target>> m_targets;
 	u64 m_given = 0;                         // frames given to textures
 	u32 m_frames = 0;
