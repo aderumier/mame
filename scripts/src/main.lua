@@ -182,6 +182,12 @@ end
 		ext_lib("flac"),
 		ext_lib("utf8proc"),
 	}
+	-- the udev lightgun provider (input_udev.cpp)
+	if _OPTIONS["targetos"]=="linux" then
+		links {
+			"udev",
+		}
+	end
 if (STANDALONE~=true) then
 	links {
 		ext_lib("sqlite3"),
