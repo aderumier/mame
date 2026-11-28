@@ -342,6 +342,8 @@ VK_IMPORT_DEVICE
 			EXT_shader_viewport_index_layer,
 			EXT_custom_border_color,
 			KHR_draw_indirect_count,
+			KHR_external_memory,    // mame3d: textures shared with other devices (overrideInternal)
+			KHR_external_memory_fd,
 			
 #	if BX_PLATFORM_ANDROID
 			KHR_android_surface,
@@ -379,6 +381,8 @@ VK_IMPORT_DEVICE
 		{ "VK_EXT_shader_viewport_index_layer",     1, false, false, true                                                         , Layer::Count },
 		{ "VK_EXT_custom_border_color",             1, false, false, true                                                         , Layer::Count },
 		{ "VK_KHR_draw_indirect_count",             1, false, false, true                                                         , Layer::Count },
+		{ "VK_KHR_external_memory",                 1, false, false, true                                                         , Layer::Count },
+		{ "VK_KHR_external_memory_fd",              1, false, false, true                                                         , Layer::Count },
 #	if BX_PLATFORM_ANDROID
 		{ VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,    1, false, false, true,                                                          Layer::Count },
 #	elif BX_PLATFORM_LINUX
@@ -2374,13 +2378,27 @@ VK_IMPORT_DEVICE
 			bgfx::release(mem);
 		}
 
-		void overrideInternal(TextureHandle /*_handle*/, uintptr_t /*_ptr*/) override
+		void overrideInternal(TextureHandle _handle, uintptr_t _ptr) override
 		{
+			// mame3d: _ptr is a VkImage of this device the caller made and
+			// owns (same size, format and mip count as the texture), kept in
+			// VK_IMAGE_LAYOUT_GENERAL: it is written by another device, so it
+			// is sampled in that layout and never transitioned here
+			m_imageViewCache.invalidateWithParent(_handle.idx);
+			TextureVK& texture = m_textures[_handle.idx];
+			texture.destroy();
+			texture.m_textureImage       = reinterpret_cast<::VkImage>(_ptr);
+			texture.m_textureDeviceMem   = VK_NULL_HANDLE;
+			texture.m_flags             |= BGFX_SAMPLER_INTERNAL_SHARED;
+			texture.m_currentImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			texture.m_sampledLayout      = VK_IMAGE_LAYOUT_GENERAL;
 		}
 
-		uintptr_t getInternal(TextureHandle /*_handle*/) override
+		uintptr_t getInternal(TextureHandle _handle) override
 		{
-			return 0;
+			// mame3d: the texture's VkImage (bgfx::overrideInternal() only
+			// overrides a texture whose internal handle is not 0)
+			return reinterpret_cast<uintptr_t>(static_cast<::VkImage>(m_textures[_handle.idx].m_textureImage) );
 		}
 
 		void destroyTexture(TextureHandle _handle) override
@@ -6163,11 +6181,14 @@ VK_DESTROY
 	{
 		m_readback.destroy();
 
-		if (VK_NULL_HANDLE != m_textureImage)
+		if (VK_NULL_HANDLE != m_textureImage
+		&&  0 == (m_flags & BGFX_SAMPLER_INTERNAL_SHARED) )
 		{
 			s_renderVK->release(m_textureImage);
 			s_renderVK->release(m_textureDeviceMem);
 		}
+		m_textureImage     = VK_NULL_HANDLE;
+		m_textureDeviceMem = VK_NULL_HANDLE;
 
 		if (VK_NULL_HANDLE != m_singleMsaaImage)
 		{
