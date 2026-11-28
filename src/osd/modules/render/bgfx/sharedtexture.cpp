@@ -28,8 +28,13 @@
 #include <bgfx/platform.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -49,6 +54,71 @@
 namespace {
 
 bgfx_shared_textures *s_instance = nullptr;
+
+
+// bgfx's render thread, when MAME makes it (bgfx_shared_textures::
+// start_render_thread): it calls bgfx::renderFrame() in a loop, and between
+// two frames runs the tasks other threads post (run_on_render_thread) and the
+// sink's own render-thread work (render_thread_hook)
+struct render_thread_state
+{
+	std::thread thread;
+	std::atomic<bool> started{ false };
+	std::atomic<bool> stop{ false };
+	std::mutex lock;
+	std::condition_variable done;
+	std::vector<std::function<void ()>> tasks;
+	u64 posted = 0;
+	u64 executed = 0;
+
+	~render_thread_state()
+	{
+		if (thread.joinable())
+		{
+			stop = true;
+			thread.join();
+		}
+	}
+};
+render_thread_state s_render;
+std::mutex s_sink_lock;     // the sink the render thread works for
+
+void render_thread_hook();  // the sink's work, under s_sink_lock
+
+void render_thread_tick()
+{
+	std::vector<std::function<void ()>> todo;
+	{
+		std::lock_guard<std::mutex> guard(s_render.lock);
+		todo.swap(s_render.tasks);
+	}
+	for (auto &task : todo)
+		task();
+	if (!todo.empty())
+	{
+		std::lock_guard<std::mutex> guard(s_render.lock);
+		s_render.executed += todo.size();
+	}
+	s_render.done.notify_all();
+
+	std::lock_guard<std::mutex> guard(s_sink_lock);
+	render_thread_hook();
+}
+
+// runs task on the render thread between two frames and waits for it (here
+// when there is no render thread of ours)
+void run_on_render_thread(std::function<void ()> &&task)
+{
+	if (!s_render.started)
+	{
+		task();
+		return;
+	}
+	std::unique_lock<std::mutex> guard(s_render.lock);
+	s_render.tasks.push_back(std::move(task));
+	u64 const target = ++s_render.posted;
+	s_render.done.wait(guard, [target] () { return s_render.executed >= target; });
+}
 
 
 // a texture as a screen texture of the chains
@@ -328,6 +398,10 @@ private:
 };
 
 std::unique_ptr<shared_d3d11> s_d3d11;
+
+void render_thread_hook()
+{
+}
 
 #else // defined(_WIN32)
 
@@ -697,19 +771,21 @@ std::unique_ptr<shared_gl> s_gl;
 class shared_vulkan : public bgfx_shared_textures, public hires3d_gpu_sink
 {
 public:
-	// nullptr when bgfx's device cannot import memory
-	static std::unique_ptr<shared_vulkan> create()
+	// nullptr when bgfx's device cannot import memory; threaded: bgfx renders
+	// on our render thread, which overrides the textures (render_thread_work)
+	static std::unique_ptr<shared_vulkan> create(bool threaded)
 	{
 		VkDevice const device = reinterpret_cast<VkDevice>(bgfx::getInternalData()->context);
 		void *const library = device ? dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL) : nullptr;
 		if (!library)
 			return nullptr;
-		std::unique_ptr<shared_vulkan> result(new shared_vulkan(library, device));
+		std::unique_ptr<shared_vulkan> result(new shared_vulkan(library, device, threaded));
 		if (!result->load() || !result->find_uuid())
 			return nullptr;
 		return result;
 	}
 
+	// on the render thread when threaded (no queue submission meanwhile)
 	virtual ~shared_vulkan()
 	{
 		if (vkDeviceWaitIdle)
@@ -800,10 +876,12 @@ public:
 		}
 
 		// bgfx makes its texture at the next frame, and it is overridden then
+		// (on the render thread when threaded)
 		uint64_t const flags = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
 		e.bgfx = bgfx::createTexture2D(uint16_t(width), uint16_t(height), false, 1, bgfx::TextureFormat::BGRA8, flags);
 		e.width = uint16_t(width);
 		e.height = uint16_t(height);
+		std::lock_guard<std::mutex> guard(m_lock);
 		int const id = m_next_id++;
 		m_entries.emplace(id, e);
 		return id;
@@ -811,12 +889,14 @@ public:
 
 	virtual bool ready(int id) const override
 	{
+		std::lock_guard<std::mutex> guard(m_lock);
 		auto const found = m_entries.find(id);
 		return (found != m_entries.end()) && found->second.ready;
 	}
 
 	virtual void written(int id) override
 	{
+		std::lock_guard<std::mutex> guard(m_lock);
 		auto const found = m_entries.find(id);
 		if (found != m_entries.end())
 			found->second.drawable = true;
@@ -826,23 +906,33 @@ public:
 	{
 		// the GPU renderer writes the texture again: it is not drawable
 		// until written(), and the draws that used it must be done
-		auto const found = m_entries.find(id);
+		std::unique_lock<std::mutex> guard(m_lock);
+		auto found = m_entries.find(id);
 		if (found == m_entries.end())
 			return true;
-		entry &e = found->second;
-		if (!done(e.drawn_frame))
+		if (!done(found->second.drawn_frame))
 		{
 			if (!wait)
 				return false;
-			vkDeviceWaitIdle(m_device);
-			m_waited = m_frame;
+
+			// the device must be idle while nothing is submitted: on the render
+			// thread when it is ours (without the lock, which it takes)
+			u64 const frame = m_frame;
+			guard.unlock();
+			run_on_render_thread([this] () { vkDeviceWaitIdle(m_device); });
+			guard.lock();
+			m_waited = std::max(m_waited, frame);
+			found = m_entries.find(id);
+			if (found == m_entries.end())
+				return true;
 		}
-		e.drawable = false;
+		found->second.drawable = false;
 		return true;
 	}
 
 	virtual void destroy(int id) override
 	{
+		std::lock_guard<std::mutex> guard(m_lock);
 		auto const found = m_entries.find(id);
 		if (found == m_entries.end())
 			return;
@@ -853,17 +943,36 @@ public:
 	// bgfx_shared_textures
 	virtual void before_frame() override
 	{
+		if (!m_threaded)
+			override_textures();
+	}
+
+	// the bgfx textures, released on the API thread before the sink is freed
+	// (on the render thread when threaded)
+	void destroy_bgfx_textures()
+	{
+		std::lock_guard<std::mutex> guard(m_lock);
 		for (auto &item : m_entries)
 		{
 			entry &e = item.second;
-			if (!e.ready && bgfx::isValid(e.bgfx) && bgfx::overrideInternal(e.bgfx, uintptr_t(e.image)))
-				e.ready = true;
+			if (bgfx::isValid(e.bgfx))
+				bgfx::destroy(e.bgfx);
+			e.bgfx = BGFX_INVALID_HANDLE;
+			e.ready = false;
 		}
+	}
+
+	// on the render thread, between two frames (threaded)
+	void render_thread_work()
+	{
+		if (m_threaded)
+			override_textures();
 	}
 
 	virtual void after_frame() override
 	{
 		// every frame counts: bgfx waits for them in turn
+		std::lock_guard<std::mutex> guard(m_lock);
 		m_frame++;
 		for (auto &item : m_entries)
 		{
@@ -885,6 +994,7 @@ public:
 
 	virtual bgfx_texture_handle_provider *provider(int id, uint16_t width, uint16_t height, uint16_t rowpixels) override
 	{
+		std::lock_guard<std::mutex> guard(m_lock);
 		auto const found = m_entries.find(id);
 		if (found == m_entries.end())
 			return nullptr;
@@ -900,6 +1010,19 @@ public:
 	}
 
 private:
+	// bgfx's textures made since, overridden with the images (bgfx makes them
+	// when it renders the frame that created them; the render thread)
+	void override_textures()
+	{
+		std::lock_guard<std::mutex> guard(m_lock);
+		for (auto &item : m_entries)
+		{
+			entry &e = item.second;
+			if (!e.ready && bgfx::isValid(e.bgfx) && bgfx::overrideInternal(e.bgfx, uintptr_t(e.image)))
+				e.ready = true;
+		}
+	}
+
 	struct entry
 	{
 		VkImage image = VK_NULL_HANDLE;
@@ -923,10 +1046,11 @@ private:
 	};
 
 	// frames bgfx keeps in flight (BGFX_CONFIG_MAX_FRAME_LATENCY in bgfx's
-	// config.h, the most it allows), plus the one being built
+	// config.h, the most it allows), plus the one being built, plus the one
+	// the render thread is rendering when it is not this thread
 	static constexpr u64 LATENCY = 3 + 1;
 
-	shared_vulkan(void *library, VkDevice device) : m_library(library), m_device(device) { }
+	shared_vulkan(void *library, VkDevice device, bool threaded) : m_library(library), m_device(device), m_threaded(threaded), m_latency(LATENCY + (threaded ? 1 : 0)) { }
 
 	bool load()
 	{
@@ -1000,7 +1124,7 @@ private:
 	// true once bgfx is done with the draws of frame
 	bool done(u64 frame) const
 	{
-		return !frame || (m_frame >= frame + LATENCY) || (m_waited >= frame);
+		return !frame || (m_frame >= frame + m_latency) || (m_waited >= frame);
 	}
 
 	void free_image(VkImage image, VkDeviceMemory memory)
@@ -1027,6 +1151,9 @@ private:
 
 	void *m_library;
 	VkDevice m_device;
+	bool const m_threaded;
+	u64 const m_latency;
+	mutable std::mutex m_lock;     // the entries, shared with the render thread
 	PFN_vkCreateImage vkCreateImage = nullptr;
 	PFN_vkDestroyImage vkDestroyImage = nullptr;
 	PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements = nullptr;
@@ -1044,6 +1171,12 @@ private:
 
 std::unique_ptr<shared_vulkan> s_vulkan;
 
+void render_thread_hook()
+{
+	if (s_vulkan)
+		s_vulkan->render_thread_work();
+}
+
 #endif // defined(_WIN32)
 
 } // anonymous namespace
@@ -1055,7 +1188,35 @@ bgfx_shared_textures *bgfx_shared_textures::instance()
 }
 
 
-void bgfx_shared_textures::start()
+void bgfx_shared_textures::start_render_thread()
+{
+	if (s_render.thread.joinable())
+		return;
+
+	// renderFrame() before bgfx::init makes the caller bgfx's render thread
+	s_render.thread = std::thread([] ()
+	{
+		bgfx::renderFrame(0);
+		s_render.started = true;
+		while (!s_render.stop)
+		{
+			render_thread_tick();
+			if (bgfx::renderFrame(10) == bgfx::RenderFrame::NoContext)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	});
+	while (!s_render.started)
+		std::this_thread::yield();
+}
+
+
+bool bgfx_shared_textures::render_thread_running()
+{
+	return s_render.started;
+}
+
+
+void bgfx_shared_textures::start(bool render_thread)
 {
 	stop();
 #if defined(_WIN32)
@@ -1085,12 +1246,16 @@ void bgfx_shared_textures::start()
 	}
 	else if (bgfx::getRendererType() == bgfx::RendererType::Vulkan)
 	{
-		s_vulkan = shared_vulkan::create();
-		if (s_vulkan)
+		std::unique_ptr<shared_vulkan> sink = shared_vulkan::create(render_thread);
+		if (sink)
 		{
+			{
+				std::lock_guard<std::mutex> guard(s_sink_lock);
+				s_vulkan = std::move(sink);
+			}
 			s_instance = s_vulkan.get();
 			hires3d_output::set_gpu_sink(s_vulkan.get());
-			osd_printf_verbose("BGFX: frames of the GPU renderers can be drawn without read-back (Vulkan)\n");
+			osd_printf_verbose("BGFX: frames of the GPU renderers can be drawn without read-back (Vulkan, %s)\n", render_thread ? "bgfx on its own thread" : "bgfx on the emulation thread");
 		}
 		else
 			osd_printf_verbose("BGFX: Vulkan cannot import the GPU renderers' memory (VK_KHR_external_memory_fd), frames are read back\n");
@@ -1114,7 +1279,20 @@ void bgfx_shared_textures::stop()
 		hires3d_output::set_gpu_sink(nullptr);
 		s_instance = nullptr;
 		s_gl.reset();
-		s_vulkan.reset();
+
+		// the render thread no longer works for it, and frees it between two
+		// frames (its device idle while nothing is submitted)
+		std::unique_ptr<shared_vulkan> sink;
+		{
+			std::lock_guard<std::mutex> guard(s_sink_lock);
+			sink = std::move(s_vulkan);
+		}
+		if (sink)
+		{
+			sink->destroy_bgfx_textures();
+			shared_vulkan *const raw = sink.release();
+			run_on_render_thread([raw] () { delete raw; });
+		}
 	}
 #endif
 }
