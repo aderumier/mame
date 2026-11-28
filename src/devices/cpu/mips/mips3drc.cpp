@@ -1182,6 +1182,20 @@ void r4650_device::static_generate_memory_accessor(drcuml_block &block, uml::cod
 		UML_LABEL(block, addrok);                                                   // addrok:
 		UML_ADD(block, I0, I0, CPR032(COP0_R4650_DBase));                           // add     i0,i0,CPR0[DBase]
 	}
+	else
+	{
+		// kseg0 and kseg1 are unmapped: their physical address is the low 29
+		// bits. The fast RAM ranges are physical, so the segment is stripped
+		// before they are checked (the memory map's global mask would strip it
+		// later anyway); without this no kernel access ever used fast RAM.
+		int notkseg01;
+		UML_CMP(block, I0, 0x80000000);                                             // cmp     i0,0x80000000
+		UML_JMPc(block, COND_B, notkseg01 = label++);                               // jb      notkseg01
+		UML_CMP(block, I0, 0xc0000000);                                             // cmp     i0,0xc0000000
+		UML_JMPc(block, COND_AE, notkseg01);                                        // jae     notkseg01
+		UML_AND(block, I0, I0, 0x1fffffff);                                         // and     i0,i0,0x1fffffff
+		UML_LABEL(block, notkseg01);                                                // notkseg01:
+	}
 
 	static_generate_fastram_accessor(block, label, size, iswrite, ismasked);
 	static_generate_memory_rw(block, size, iswrite, ismasked);
