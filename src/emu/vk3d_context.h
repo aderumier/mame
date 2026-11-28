@@ -141,10 +141,13 @@ public:
 	bool init_device(std::string &error, VkPhysicalDeviceFeatures const *wanted = nullptr);
 	VkPhysicalDeviceFeatures const &enabled_features() const { return m_enabled; }
 
-	// the device can import Windows memory handles (Vulkan 1.1 and
-	// VK_KHR_external_memory_win32), and the LUID of its adapter
+	// the device can share memory with the OSD renderer (Vulkan 1.1, and
+	// VK_KHR_external_memory_win32 to import Windows memory handles, or
+	// VK_KHR_external_memory_fd to export file descriptors), and the LUID
+	// and UUID of its adapter
 	bool external_memory() const { return m_external_memory; }
 	u8 const *luid() const { return m_luid; }
+	u8 const *uuid() const { return m_uuid; }
 
 	// memory helpers
 	int find_memory(u32 type_bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) const;
@@ -173,6 +176,7 @@ public:
 	PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2 = nullptr;
 	PFN_vkGetPhysicalDeviceImageFormatProperties2 vkGetPhysicalDeviceImageFormatProperties2 = nullptr;
 	PFN_vkVoidFunction vkGetMemoryWin32HandlePropertiesKHR = nullptr; // see vk3d_share.cpp
+	PFN_vkVoidFunction vkGetMemoryFdKHR = nullptr;                    // see vk3d_share.cpp
 
 	VkInstance instance = VK_NULL_HANDLE;
 	VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -193,6 +197,7 @@ private:
 	VkPhysicalDeviceFeatures m_enabled{};
 	bool m_external_memory = false;
 	u8 m_luid[8]{};
+	u8 m_uuid[16]{};
 	std::vector<VkShaderModule> m_modules;
 };
 

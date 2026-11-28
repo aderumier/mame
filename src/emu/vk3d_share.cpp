@@ -6,8 +6,13 @@
 
     Frames of a GPU renderer handed to the OSD renderer (mame3d).
 
-    The textures come from the sink as Direct3D 11 textures shared
-    through NT handles, imported as dedicated Vulkan memory.  Ownership
+    On Windows, the textures come from the sink as Direct3D 11 textures
+    shared through NT handles, imported as dedicated Vulkan memory.
+    Elsewhere the way is reversed: each texture is a Vulkan image in
+    dedicated memory exported as a file descriptor, which the sink
+    imports in OpenGL (GL_EXT_memory_object_fd); it is RGBA8, the only
+    format both share, and holds the BGRA frame as is (the texture swaps
+    red and blue).  Ownership
     goes to the external queue family once a frame is copied, and comes
     back when the next one is; the OSD renderer draws a texture after the
     renderer waited for its batch (hires3d ready callback), and acquire()
@@ -25,12 +30,20 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include "bgfx/3rdparty/khronos/vulkan-local/vulkan_win32.h"
+#else
+#include <unistd.h>
 #endif
 
 
 namespace {
 
+#if defined(_WIN32)
 constexpr VkFormat FORMAT = VK_FORMAT_B8G8R8A8_UNORM;
+#else
+// what OpenGL imports (GL_RGBA8); the frames are copied in as they are
+constexpr VkFormat FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr VkExternalMemoryHandleTypeFlagBits HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+#endif
 constexpr size_t MIN_TARGETS = 3;
 constexpr size_t MAX_TARGETS = 5;
 
@@ -120,7 +133,37 @@ bool vk3d_share::supported(hires3d_gpu_sink &sink)
 	osd_printf_verbose("vk3d_share: frames handed to the display on %s without read-back\n", m_context.name);
 	return true;
 #else
-	return false;
+	if (!m_context.external_memory() || !m_cmd || !m_fence)
+		return false;
+	u8 uuid[16];
+	if (!sink.device_uuid(uuid))
+		return false;
+	if (std::memcmp(uuid, m_context.uuid(), sizeof(uuid)))
+	{
+		osd_printf_verbose("vk3d_share: the display draws on another GPU, frames are read back\n");
+		return false;
+	}
+
+	// an RGBA8 image whose memory can be exported as a file descriptor
+	VkPhysicalDeviceExternalImageFormatInfo external{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
+	external.handleType = HANDLE_TYPE;
+	VkPhysicalDeviceImageFormatInfo2 info{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2 };
+	info.pNext = &external;
+	info.format = FORMAT;
+	info.type = VK_IMAGE_TYPE_2D;
+	info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	VkExternalImageFormatProperties external_properties{ VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
+	VkImageFormatProperties2 properties{ VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+	properties.pNext = &external_properties;
+	if ((m_context.vkGetPhysicalDeviceImageFormatProperties2(m_context.physical, &info, &properties) != VK_SUCCESS) ||
+			!(external_properties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
+	{
+		osd_printf_verbose("vk3d_share: %s cannot export images to the display, frames are read back\n", m_context.name);
+		return false;
+	}
+	osd_printf_verbose("vk3d_share: frames handed to the display on %s without read-back (OpenGL)\n", m_context.name);
+	return true;
 #endif
 }
 
@@ -195,7 +238,76 @@ bool vk3d_share::create_target(hires3d_gpu_sink &sink)
 	m_targets.push_back(std::move(t));
 	return true;
 #else
-	return false;
+	auto t = std::make_unique<target>();
+
+	// the texture starts at the top left corner of the shown area and is as
+	// wide as a row of the bitmap, as the OSD renderer sees the bitmap
+	t->bitmap.allocate(m_shown.right() + 1, m_shown.bottom() + 1);
+	int const width = t->bitmap.rowpixels();
+	int const height = m_shown.height();
+
+	VkExternalMemoryImageCreateInfo external{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+	external.handleTypes = HANDLE_TYPE;
+	VkImageCreateInfo info{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	info.pNext = &external;
+	info.imageType = VK_IMAGE_TYPE_2D;
+	info.format = FORMAT;
+	info.extent = { u32(width), u32(height), 1 };
+	info.mipLevels = 1;
+	info.arrayLayers = 1;
+	info.samples = VK_SAMPLE_COUNT_1_BIT;
+	info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	int fd = -1;
+	VkDeviceSize size = 0;
+	bool ok = (m_context.vkCreateImage(m_context.device, &info, nullptr, &t->image) == VK_SUCCESS);
+	if (ok)
+	{
+		VkMemoryRequirements requirements;
+		m_context.vkGetImageMemoryRequirements(m_context.device, t->image, &requirements);
+		size = requirements.size;
+		int const type = m_context.find_memory(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		VkMemoryDedicatedAllocateInfo dedicated{ VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+		dedicated.image = t->image;
+		VkExportMemoryAllocateInfo exported{ VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
+		exported.pNext = &dedicated;
+		exported.handleTypes = HANDLE_TYPE;
+		VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		alloc.pNext = &exported;
+		alloc.allocationSize = requirements.size;
+		alloc.memoryTypeIndex = (type >= 0) ? u32(type) : 0;
+		ok = (type >= 0) &&
+				(m_context.vkAllocateMemory(m_context.device, &alloc, nullptr, &t->memory) == VK_SUCCESS) &&
+				(m_context.vkBindImageMemory(m_context.device, t->image, t->memory, 0) == VK_SUCCESS);
+	}
+	if (ok)
+	{
+		VkMemoryGetFdInfoKHR get{ VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
+		get.memory = t->memory;
+		get.handleType = HANDLE_TYPE;
+		auto const get_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(m_context.vkGetMemoryFdKHR);
+		ok = (get_fd(m_context.device, &get, &fd) == VK_SUCCESS) && (fd >= 0);
+	}
+	if (ok)
+	{
+		// the sink owns the descriptor from here, even when it fails
+		t->id = sink.import(width, height, fd, u64(size));
+		fd = -1;
+		ok = (t->id != 0);
+	}
+	if (!ok)
+	{
+		if (fd >= 0)
+			close(fd);
+		osd_printf_warning("vk3d_share: handing an image to the display failed, frames are read back\n");
+		destroy_target(*t);
+		m_supported = 0;
+		return false;
+	}
+	m_targets.push_back(std::move(t));
+	return true;
 #endif
 }
 

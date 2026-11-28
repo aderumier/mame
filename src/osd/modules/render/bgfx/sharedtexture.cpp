@@ -6,7 +6,8 @@
 //  of the emulation (mame3d)
 //
 //  bgfx draws on the emulation thread then (single-threaded):
-//  its Direct3D 11 device and context are only used from there.
+//  its Direct3D 11 device and context (or OpenGL context, on the
+//  other systems) are only used from there.
 //  Each texture is a Direct3D 11 texture (a shader resource)
 //  created with an NT handle that the GPU renderer imports, and
 //  a bgfx texture overridden with it once bgfx made its own
@@ -36,6 +37,10 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#include <type_traits>
 #endif
 
 
@@ -322,6 +327,359 @@ private:
 
 std::unique_ptr<shared_d3d11> s_d3d11;
 
+#else // defined(_WIN32)
+
+// OpenGL, through GL_EXT_memory_object_fd: the GPU renderer exports the
+// memory of each frame image and the textures are made over it.  The GL
+// context is bgfx's, current on this thread (single-threaded bgfx).  The
+// frames that draw shared textures end with a fence of a ring, as the
+// event queries of Direct3D 11.
+
+typedef unsigned int GLenum;
+typedef unsigned int GLuint;
+typedef int GLint;
+typedef int GLsizei;
+typedef unsigned char GLubyte;
+typedef unsigned long long GLuint64;
+typedef unsigned int GLbitfield;
+typedef struct __GLsync *GLsync;
+
+constexpr GLenum GL_TEXTURE_2D = 0x0DE1;
+constexpr GLenum GL_TEXTURE_BINDING_2D = 0x8069;
+constexpr GLenum GL_TEXTURE_MIN_FILTER = 0x2801;
+constexpr GLenum GL_TEXTURE_MAG_FILTER = 0x2800;
+constexpr GLint GL_NEAREST = 0x2600;
+constexpr GLenum GL_TEXTURE_SWIZZLE_R = 0x8E42;
+constexpr GLenum GL_TEXTURE_SWIZZLE_B = 0x8E44;
+constexpr GLint GL_RED = 0x1903;
+constexpr GLint GL_BLUE = 0x1905;
+constexpr GLenum GL_RGBA8 = 0x8058;
+constexpr GLenum GL_EXTENSIONS = 0x1F03;
+constexpr GLenum GL_NUM_EXTENSIONS = 0x821D;
+constexpr GLenum GL_TEXTURE_TILING_EXT = 0x9580;
+constexpr GLenum GL_DEDICATED_MEMORY_OBJECT_EXT = 0x9581;
+constexpr GLint GL_OPTIMAL_TILING_EXT = 0x9584;
+constexpr GLenum GL_HANDLE_TYPE_OPAQUE_FD_EXT = 0x9586;
+constexpr GLenum GL_NUM_DEVICE_UUIDS_EXT = 0x9596;
+constexpr GLenum GL_DEVICE_UUID_EXT = 0x9597;
+constexpr GLenum GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+constexpr GLenum GL_ALREADY_SIGNALED = 0x911A;
+constexpr GLenum GL_CONDITION_SATISFIED = 0x911C;
+constexpr GLbitfield GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001;
+
+struct gl_functions
+{
+	void (*GetIntegerv)(GLenum, GLint *) = nullptr;
+	GLubyte const *(*GetStringi)(GLenum, GLuint) = nullptr;
+	void (*GenTextures)(GLsizei, GLuint *) = nullptr;
+	void (*DeleteTextures)(GLsizei, GLuint const *) = nullptr;
+	void (*BindTexture)(GLenum, GLuint) = nullptr;
+	void (*TexParameteri)(GLenum, GLenum, GLint) = nullptr;
+	void (*CreateMemoryObjectsEXT)(GLsizei, GLuint *) = nullptr;
+	void (*DeleteMemoryObjectsEXT)(GLsizei, GLuint const *) = nullptr;
+	void (*MemoryObjectParameterivEXT)(GLuint, GLenum, GLint const *) = nullptr;
+	void (*ImportMemoryFdEXT)(GLuint, GLuint64, GLenum, GLint) = nullptr;
+	void (*TexStorageMem2DEXT)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLuint, GLuint64) = nullptr;
+	void (*GetUnsignedBytei_vEXT)(GLenum, GLuint, GLubyte *) = nullptr;
+	GLsync (*FenceSync)(GLenum, GLbitfield) = nullptr;
+	GLenum (*ClientWaitSync)(GLsync, GLbitfield, GLuint64) = nullptr;
+	void (*DeleteSync)(GLsync) = nullptr;
+	void (*Flush)() = nullptr;
+
+	// from the GL library bgfx uses (GLX, or EGL); false if anything is missing
+	bool load()
+	{
+		using proc_loader = void *(*)(char const *);
+		proc_loader loader = nullptr;
+		if (void *const glx = dlsym(RTLD_DEFAULT, "glXGetProcAddressARB"))
+			loader = reinterpret_cast<proc_loader>(glx);
+		else if (void *const egl = dlsym(RTLD_DEFAULT, "eglGetProcAddress"))
+			loader = reinterpret_cast<proc_loader>(egl);
+		if (!loader)
+			return false;
+		bool ok = true;
+		auto const get = [&loader, &ok] (auto &function, char const *name)
+		{
+			function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(loader(name));
+			ok = ok && function;
+		};
+		get(GetIntegerv, "glGetIntegerv");
+		get(GetStringi, "glGetStringi");
+		get(GenTextures, "glGenTextures");
+		get(DeleteTextures, "glDeleteTextures");
+		get(BindTexture, "glBindTexture");
+		get(TexParameteri, "glTexParameteri");
+		get(CreateMemoryObjectsEXT, "glCreateMemoryObjectsEXT");
+		get(DeleteMemoryObjectsEXT, "glDeleteMemoryObjectsEXT");
+		get(MemoryObjectParameterivEXT, "glMemoryObjectParameterivEXT");
+		get(ImportMemoryFdEXT, "glImportMemoryFdEXT");
+		get(TexStorageMem2DEXT, "glTexStorageMem2DEXT");
+		get(GetUnsignedBytei_vEXT, "glGetUnsignedBytei_vEXT");
+		get(FenceSync, "glFenceSync");
+		get(ClientWaitSync, "glClientWaitSync");
+		get(DeleteSync, "glDeleteSync");
+		get(Flush, "glFlush");
+		return ok;
+	}
+
+	bool has_extension(char const *name) const
+	{
+		GLint count = 0;
+		GetIntegerv(GL_NUM_EXTENSIONS, &count);
+		for (GLint i = 0; i < count; i++)
+		{
+			char const *const extension = reinterpret_cast<char const *>(GetStringi(GL_EXTENSIONS, GLuint(i)));
+			if (extension && !std::strcmp(extension, name))
+				return true;
+		}
+		return false;
+	}
+};
+
+
+class shared_gl : public bgfx_shared_textures, public hires3d_gpu_sink
+{
+public:
+	// nullptr when the context cannot import memory
+	static std::unique_ptr<shared_gl> create()
+	{
+		gl_functions gl;
+		if (!gl.load() || !gl.has_extension("GL_EXT_memory_object") || !gl.has_extension("GL_EXT_memory_object_fd"))
+			return nullptr;
+		GLint devices = 0;
+		gl.GetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &devices);
+		if (devices < 1)
+			return nullptr;
+		std::unique_ptr<shared_gl> result(new shared_gl(gl));
+		gl.GetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, result->m_uuid);
+		return result;
+	}
+
+	virtual ~shared_gl()
+	{
+		for (auto &item : m_entries)
+			release(item.second);
+		for (GLsync &sync : m_syncs)
+			if (sync)
+				m_gl.DeleteSync(sync);
+	}
+
+	// hires3d_gpu_sink
+	virtual void adapter_luid(u8 *luid) const override
+	{
+		std::memset(luid, 0, 8);
+	}
+
+	virtual int create(int width, int height, void *&handle) override
+	{
+		// textures come from import() here
+		handle = nullptr;
+		return 0;
+	}
+
+	virtual bool device_uuid(u8 *uuid) const override
+	{
+		std::memcpy(uuid, m_uuid, sizeof(m_uuid));
+		return true;
+	}
+
+	virtual int import(int width, int height, int fd, u64 size) override
+	{
+		if ((width <= 0) || (height <= 0) || (width > 16384) || (height > 16384))
+		{
+			close(fd);
+			return 0;
+		}
+		entry e;
+		m_gl.CreateMemoryObjectsEXT(1, &e.memory);
+		if (!e.memory)
+		{
+			close(fd);
+			return 0;
+		}
+		GLint const dedicated = 1;
+		m_gl.MemoryObjectParameterivEXT(e.memory, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+		m_gl.ImportMemoryFdEXT(e.memory, size, GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd); // owns fd now
+
+		// the texture over it, bound without disturbing bgfx's own bindings
+		GLint previous = 0;
+		m_gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+		m_gl.GenTextures(1, &e.texture);
+		m_gl.BindTexture(GL_TEXTURE_2D, e.texture);
+		m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_OPTIMAL_TILING_EXT);
+		m_gl.TexStorageMem2DEXT(GL_TEXTURE_2D, 1, GL_RGBA8, width, height, e.memory, 0);
+		m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		// the image holds BGRA pixels in its RGBA channels
+		m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+		m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+		m_gl.BindTexture(GL_TEXTURE_2D, GLuint(previous));
+
+		// bgfx makes its texture at the next frame, and it is overridden then
+		uint64_t const flags = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
+		e.bgfx = bgfx::createTexture2D(uint16_t(width), uint16_t(height), false, 1, bgfx::TextureFormat::BGRA8, flags);
+		e.width = uint16_t(width);
+		e.height = uint16_t(height);
+		int const id = m_next_id++;
+		m_entries.emplace(id, e);
+		return id;
+	}
+
+	virtual bool ready(int id) const override
+	{
+		auto const found = m_entries.find(id);
+		return (found != m_entries.end()) && found->second.ready;
+	}
+
+	virtual void written(int id) override
+	{
+		auto const found = m_entries.find(id);
+		if (found != m_entries.end())
+			found->second.drawable = true;
+	}
+
+	virtual bool idle(int id, bool wait) override
+	{
+		// the GPU renderer writes the texture again: it is not drawable
+		// until written(), and the draws that used it must be done
+		auto const found = m_entries.find(id);
+		if (found == m_entries.end())
+			return true;
+		entry &e = found->second;
+		if (!done(e.drawn_frame, wait))
+			return false;
+		e.drawable = false;
+		return true;
+	}
+
+	virtual void destroy(int id) override
+	{
+		auto const found = m_entries.find(id);
+		if (found == m_entries.end())
+			return;
+		release(found->second);
+		m_entries.erase(found);
+	}
+
+	// bgfx_shared_textures
+	virtual void before_frame() override
+	{
+		for (auto &item : m_entries)
+		{
+			entry &e = item.second;
+			if (!e.ready && bgfx::isValid(e.bgfx) && bgfx::overrideInternal(e.bgfx, uintptr_t(e.texture)))
+				e.ready = true;
+		}
+	}
+
+	virtual void after_frame() override
+	{
+		// the frame that drew shared textures ends with a fence
+		bool drawn = false;
+		for (auto &item : m_entries)
+			drawn = drawn || item.second.drawn;
+		if (!drawn)
+			return;
+		m_frame++;
+		int const index = int(m_frame % SYNCS);
+		if (m_syncs[index])
+			m_gl.DeleteSync(m_syncs[index]);
+		m_syncs[index] = m_gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		m_sync_frame[index] = m_frame;
+		m_gl.Flush();
+		for (auto &item : m_entries)
+		{
+			entry &e = item.second;
+			if (e.drawn)
+				e.drawn_frame = m_frame;
+			e.drawn = false;
+		}
+	}
+
+	virtual bgfx_texture_handle_provider *provider(int id, uint16_t width, uint16_t height, uint16_t rowpixels) override
+	{
+		auto const found = m_entries.find(id);
+		if (found == m_entries.end())
+			return nullptr;
+		entry &e = found->second;
+		if (!e.ready || !e.drawable || (e.width != rowpixels) || (e.height != height) || (width > rowpixels))
+			return nullptr;
+		e.provider.m_handle = e.bgfx;
+		e.provider.m_width = width;
+		e.provider.m_height = height;
+		e.provider.m_rowpixels = rowpixels;
+		e.drawn = true;
+		return &e.provider;
+	}
+
+private:
+	struct entry
+	{
+		GLuint memory = 0;
+		GLuint texture = 0;
+		bgfx::TextureHandle bgfx = BGFX_INVALID_HANDLE;
+		uint16_t width = 0;
+		uint16_t height = 0;
+		bool ready = false;     // the bgfx texture is overridden
+		bool drawable = false;  // holds a frame the GPU renderer wrote
+		bool drawn = false;     // drawn in the frame being built
+		u64 drawn_frame = 0;    // last frame that drew it, 0 if none
+		shared_provider provider;
+	};
+
+	shared_gl(gl_functions const &gl) : m_gl(gl) { }
+
+	// true once the draws of frame are done on the GPU (with wait, waits
+	// for them, a second at most)
+	bool done(u64 frame, bool wait)
+	{
+		osd_ticks_t const start = osd_ticks();
+		while (m_done < frame)
+		{
+			for (int i = 0; i < SYNCS; i++)
+				if (m_syncs[i] && (m_sync_frame[i] > m_done))
+				{
+					GLenum const status = m_gl.ClientWaitSync(m_syncs[i], wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, 0);
+					if ((status == GL_ALREADY_SIGNALED) || (status == GL_CONDITION_SATISFIED))
+						m_done = std::max(m_done, m_sync_frame[i]);
+				}
+			if (m_done >= frame)
+				break;
+			if (!wait)
+				return false;
+			if (osd_ticks() - start > osd_ticks_per_second())
+				return true;
+			std::this_thread::yield();
+		}
+		return true;
+	}
+
+	void release(entry &e)
+	{
+		// bgfx only forgets the texture (shared, it does not delete it) when
+		// its own is destroyed, at the next frame
+		if (bgfx::isValid(e.bgfx))
+			bgfx::destroy(e.bgfx);
+		if (e.texture)
+			m_gl.DeleteTextures(1, &e.texture);
+		if (e.memory)
+			m_gl.DeleteMemoryObjectsEXT(1, &e.memory);
+		e = entry();
+	}
+
+	gl_functions m_gl;
+	u8 m_uuid[16]{};
+	std::map<int, entry> m_entries;
+	int m_next_id = 1;
+	static constexpr int SYNCS = 8;
+	GLsync m_syncs[SYNCS]{};
+	u64 m_sync_frame[SYNCS]{};     // frame each fence ends
+	u64 m_frame = 0;               // frames that drew shared textures
+	u64 m_done = 0;                // the last of them known done on the GPU
+};
+
+std::unique_ptr<shared_gl> s_gl;
+
 #endif // defined(_WIN32)
 
 } // anonymous namespace
@@ -348,6 +706,19 @@ void bgfx_shared_textures::start()
 			osd_printf_verbose("BGFX: frames of the GPU renderers can be drawn without read-back\n");
 		}
 	}
+#else
+	if (bgfx::getRendererType() == bgfx::RendererType::OpenGL)
+	{
+		s_gl = shared_gl::create();
+		if (s_gl)
+		{
+			s_instance = s_gl.get();
+			hires3d_output::set_gpu_sink(s_gl.get());
+			osd_printf_verbose("BGFX: frames of the GPU renderers can be drawn without read-back (OpenGL)\n");
+		}
+		else
+			osd_printf_verbose("BGFX: OpenGL cannot import the GPU renderers' memory (GL_EXT_memory_object_fd), frames are read back\n");
+	}
 #endif
 }
 
@@ -360,6 +731,13 @@ void bgfx_shared_textures::stop()
 		hires3d_output::set_gpu_sink(nullptr);
 		s_instance = nullptr;
 		s_d3d11.reset();
+	}
+#else
+	if (s_gl)
+	{
+		hires3d_output::set_gpu_sink(nullptr);
+		s_instance = nullptr;
+		s_gl.reset();
 	}
 #endif
 }
