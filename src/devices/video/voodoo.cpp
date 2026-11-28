@@ -1239,8 +1239,58 @@ u16 *voodoo_1_device::lfb_buffer_indirect(int index)
 void voodoo_1_device::prepare_for_read()
 {
 	// if we have something pending, flush the FIFOs up to the current time
-	if (operation_pending())
+	if (operation_pending() && operation_due())
 		flush_fifos(machine().time());
+}
+
+
+//-------------------------------------------------
+//  operation_due - njz3: false when the pending
+//  operation is certainly not over yet, so that
+//  flush_fifos would do nothing; asking the
+//  scheduler for the time on every register
+//  access was about 13% of Road Burners' main
+//  thread in races, so while our CPU is the one
+//  running, compare its cycle count with the
+//  cycle at which the operation ends instead
+//-------------------------------------------------
+
+bool voodoo_1_device::operation_due()
+{
+	if (machine().scheduler().currently_executing() != static_cast<device_execute_interface *>(m_cpu.target()))
+		return true;
+
+	u64 const cycles = m_cpu->total_cycles();
+	u32 const clock = m_cpu->clock();
+	if ((m_due_end == m_operation_end) && (m_due_clock == clock) && (cycles < m_due_cycles))
+		return false;
+
+	attotime const now = machine().time();
+	if (m_operation_end <= now)
+		return true;
+
+	// rounded down, so the exact time is asked again at the last cycle
+	m_due_end = m_operation_end;
+	m_due_clock = clock;
+	m_due_cycles = cycles + m_cpu->attotime_to_cycles(m_operation_end - now);
+	return false;
+}
+
+
+//-------------------------------------------------
+//  eat_until_operation_end - njz3: a register the
+//  CPU spins on cannot change before the pending
+//  operation ends; let our CPU skip to that point
+//  (eat_cycles stops at the end of its timeslice)
+//-------------------------------------------------
+
+void voodoo_1_device::eat_until_operation_end()
+{
+	if (!operation_pending() || (machine().scheduler().currently_executing() != static_cast<device_execute_interface *>(m_cpu.target())))
+		return;
+	attotime const now = machine().time();
+	if (m_operation_end > now)
+		m_cpu->eat_cycles(int(std::min<u64>(m_cpu->attotime_to_cycles(m_operation_end - now) + 1, 0x7fffffff)));
 }
 
 
@@ -1257,7 +1307,7 @@ bool voodoo_1_device::prepare_for_write()
 
 	// if we have something pending, flush the FIFOs up to the current time
 	bool pending = operation_pending();
-	if (pending)
+	if (pending && operation_due())
 	{
 		flush_fifos(machine().time());
 		pending = operation_pending();

@@ -1491,3 +1491,36 @@ known).
     measure the gain here; to be measured on a cabinet.
   - The emulation is not exactly repeatable: two runs of the same exe
     read slightly different hunks (host timing, e.g. the Voodoo threads).
+
+### Continued, 2026-11-28: Road Burners races, Voodoo 2 CMDFIFO polling
+
+- gf5ad13e on Racecab2 (i5-4590): throttled 90.8%, unthrottled 95.6%,
+  -video none 118.9%, -nowaitvsync unthrottled 122%, but throttled 90%
+  whatever waitvsync, lowlatency, sleep or autoframeskip. Image borne's
+  reading was right: the average hides that light scenes run far above
+  100% and race scenes below. `essais-bornes/speedlog.lua` (autoboot
+  script) logs the speed every 2 emulated seconds: here 120-140% in races,
+  300-1200% elsewhere.
+- RIP sampler (suspend the main thread, read RIP, symbolize with
+  dbghelp, about 600 Hz) restricted to the slow stretches: 13% in
+  `local_time`/`scheduler::time`/`clocks_to_attotime`, from the Voodoo's
+  `prepare_for_read/write` asking for the time on each access.
+- A Lua read tap on the Voodoo registers: the game reads cmdFifoRdPtr
+  (0x1E8) 158,000 times a frame, waiting for room in the CMDFIFO.
+- Fixes in `voodoo.cpp`/`voodoo_2.cpp`:
+  - `reg_cmdfifoptr_r` calls `eat_until_operation_end`: the pointer only
+    moves when the pending operation ends (commands run in `flush_fifos`
+    once `m_operation_end` is reached), so the CPU eats the cycles up to
+    it (`eat_cycles` stops at the end of the timeslice, so timers and
+    interrupts keep their time). 242 reads a frame instead of 158,000.
+  - `operation_due`: while our CPU runs, compare its cycle count with the
+    cycle at which the operation ends (computed once, rounded down) instead
+    of asking the scheduler for the time; `flush_fifos` does nothing
+    before that anyway. Checked over 751 million skipped calls: never
+    skipped one that was due.
+- Here, race stretches went from 120-140% to 160-215%, the 180 s average
+  from 192% to 232%. Snapshots at fixed frames: same scene at frame
+  2600; at 6000 the demo has diverged (as between two runs of the same
+  exe), pictures correct. Voodoo games run 60 s at x2 without error:
+  roadburn, calspeed, sf2049, sfrush, thrild2, gticlub2, racingj,
+  thrilld.

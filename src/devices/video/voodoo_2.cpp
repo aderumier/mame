@@ -905,6 +905,10 @@ u32 voodoo_2_device::reg_hvretrace_r(u32 chipmask, u32 regnum)
 
 u32 voodoo_2_device::reg_cmdfifoptr_r(u32 chipmask, u32 regnum)
 {
+	// njz3: games spin here waiting for room in the CMDFIFO (Road Burners
+	// reads it 158,000 times a frame in races); the pointer only moves when
+	// the pending operation ends, so the CPU skips to that point
+	eat_until_operation_end();
 	return m_cmdfifo.read_pointer();
 }
 

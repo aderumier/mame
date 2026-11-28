@@ -664,6 +664,8 @@ protected:
 
 	// stall management
 	bool operation_pending() const { return !m_operation_end.is_zero(); }
+	bool operation_due();
+	void eat_until_operation_end();
 	void clear_pending_operation() { m_operation_end = attotime::zero; }
 	void check_stalled_cpu(attotime current_time);
 	void stall_cpu(stall_state state);
@@ -686,6 +688,9 @@ protected:
 	stall_state m_stall_state;               // state of the system if we're stalled
 	int m_stall_trigger;                     // trigger used for stalling
 	attotime m_operation_end;                // time when the pending operation ends
+	attotime m_due_end;                      // njz3: m_operation_end that m_due_cycles was computed for
+	u64 m_due_cycles = 0;                    // njz3: CPU cycle count before which that operation is not over
+	u32 m_due_clock = 0;                     // njz3: CPU clock that m_due_cycles was computed with
 	voodoo::memory_fifo m_pci_fifo;          // PCI FIFO
 	voodoo::memory_fifo m_fbmem_fifo;        // framebuffer memory fifo
 	bool m_flush_flag;                       // true if we are currently flushing FIFOs

@@ -169,6 +169,19 @@ Display
   a background that does not extend past the 4:3 screen (HNG64 menus) is
   stretched with the rest.
 
+Since mame3d 0.289-2670-gf5ad13e
+- Road Burners still ran at about 90% on a cabinet in races (the demo's
+  light scenes are fast, its race scenes were too slow). In races the game
+  waits for room in the Voodoo 2 command FIFO by reading its read pointer
+  in a tight loop: 158,000 reads a frame, each one going through the PCI
+  bridge and the Voodoo. The pointer cannot move before the Voodoo's
+  current operation ends, so a read now lets the CPU skip to that point:
+  242 reads a frame, and race scenes about 40% faster here. The Voodoo
+  also stops asking the scheduler for the time on each register access
+  while its operation is not over. Same pictures; the other Voodoo games
+  (California Speed, Rush, Rush 2049, Thrill Drive 1 and 2, GTI Club 2,
+  Racing Jam) checked.
+
 Since mame3d 0.289-2669-g840e091
 - Road Burners ran at about 90% of full speed on a cabinet. It reads the
   same areas of its hard disk over and over (each 4 KB block about ten
