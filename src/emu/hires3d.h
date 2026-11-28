@@ -16,7 +16,8 @@
     updates and the native bitmap are not affected.
 
     A GPU renderer can also leave the frame on the GPU: when the OSD
-    renderer registers a hires3d_gpu_sink (bgfx on Direct3D 11), the GPU
+    renderer registers a hires3d_gpu_sink (bgfx on Direct3D 11, or on
+    OpenGL with GL_EXT_memory_object_fd elsewhere), the GPU
     renderer copies the frame into a texture of the sink instead of
     reading it back, and the OSD renderer draws that texture.  The bitmap
     is then only filled when the CPU needs the frame (snapshots and
@@ -78,6 +79,18 @@ public:
 	virtual bool idle(int id, bool wait) = 0;
 
 	virtual void destroy(int id) = 0;
+
+	// the other way, where the OSD renderer cannot make shareable textures
+	// (OpenGL): the GPU renderer exports the memory of an RGBA8 image and
+	// the sink imports it.  device_uuid() gives the UUID of the GPU that
+	// draws (16 bytes), false when the sink only works with create();
+	// import() makes a texture of width x height pixels over the memory
+	// (size bytes, a dedicated allocation, optimal tiling) exported as the
+	// file descriptor fd, which it owns from then on (closed on failure);
+	// it returns the texture's id (above 0), or 0.  The image holds BGRA
+	// pixels in its RGBA channels: the texture swaps red and blue.
+	virtual bool device_uuid(u8 *uuid) const { return false; }
+	virtual int import(int width, int height, int fd, u64 size) { return 0; }
 };
 
 

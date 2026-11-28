@@ -132,7 +132,8 @@ bool vk3d_context::init_device(std::string &error, VkPhysicalDeviceFeatures cons
 	vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
 
 	// what sharing the frames needs: Vulkan 1.1 on the device, its LUID and
-	// the import of Windows memory handles
+	// the import of Windows memory handles, or elsewhere its UUID and the
+	// export of memory as file descriptors (imported by OpenGL)
 	char const *extensions[1];
 	u32 extension_count = 0;
 	if ((api >= VK_API_VERSION_1_1) && (properties.apiVersion >= VK_API_VERSION_1_1))
@@ -148,15 +149,25 @@ bool vk3d_context::init_device(std::string &error, VkPhysicalDeviceFeatures cons
 			vkGetPhysicalDeviceProperties2(physical, &properties2);
 			luid_valid = id.deviceLUIDValid;
 			std::memcpy(m_luid, id.deviceLUID, sizeof(m_luid));
+			std::memcpy(m_uuid, id.deviceUUID, sizeof(m_uuid));
 		}
 		u32 available = 0;
 		vkEnumerateDeviceExtensionProperties(physical, nullptr, &available, nullptr);
 		std::vector<VkExtensionProperties> list(available);
 		vkEnumerateDeviceExtensionProperties(physical, nullptr, &available, list.data());
+#if defined(_WIN32)
+		char const *const wanted_extension = "VK_KHR_external_memory_win32";
+		bool const id_valid = luid_valid;
+#else
+		// the GPU is matched by its UUID here (the LUID is a Windows one)
+		char const *const wanted_extension = "VK_KHR_external_memory_fd";
+		bool const id_valid = (vkGetPhysicalDeviceProperties2 != nullptr);
+		(void)luid_valid;
+#endif
 		for (VkExtensionProperties const &extension : list)
-			if (!std::strcmp(extension.extensionName, "VK_KHR_external_memory_win32") && luid_valid && vkGetPhysicalDeviceImageFormatProperties2)
+			if (!std::strcmp(extension.extensionName, wanted_extension) && id_valid && vkGetPhysicalDeviceImageFormatProperties2)
 			{
-				extensions[extension_count++] = "VK_KHR_external_memory_win32";
+				extensions[extension_count++] = wanted_extension;
 				m_external_memory = true;
 			}
 	}
@@ -201,8 +212,13 @@ bool vk3d_context::init_device(std::string &error, VkPhysicalDeviceFeatures cons
 	vkGetDeviceQueue(device, queue_family, 0, &queue);
 	if (m_external_memory)
 	{
+#if defined(_WIN32)
 		vkGetMemoryWin32HandlePropertiesKHR = vkGetDeviceProcAddr(device, "vkGetMemoryWin32HandlePropertiesKHR");
 		m_external_memory = (vkGetMemoryWin32HandlePropertiesKHR != nullptr);
+#else
+		vkGetMemoryFdKHR = vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
+		m_external_memory = (vkGetMemoryFdKHR != nullptr);
+#endif
 	}
 
 	VkCommandPoolCreateInfo pool_info{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
