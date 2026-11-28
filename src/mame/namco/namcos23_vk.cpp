@@ -110,6 +110,7 @@ struct namcos23_vk::impl : vk3d_context
 
 	std::unique_ptr<vk3d_share> share;
 	vk3d_share::target *shown_shared = nullptr;
+	bitmap_rgb32 const *last_shared = nullptr;   // the shared texture this frame went into, shown by the next call
 
 	std::vector<u32> records;
 	VkClearValue clear{};
@@ -656,6 +657,22 @@ bool namcos23_vk::end_frame(pen_t const *palette, u32 colors, u16 const *text, t
 	if (shared)
 	{
 		s.share->submitted(*shared, true);
+
+		// show the previous frame's texture, as the read-back below: its
+		// batch was waited for at the top of this call (the GPU had a whole
+		// emulated frame for it), so the display does not wait for the GPU
+		// to draw this one; one frame behind, as the board's frame buffer
+		vk3d_share::target *const previous = s.last_shared ? s.share->find(s.last_shared) : nullptr;
+		s.last_shared = &s.share->bitmap(*shared);
+		s.readback_filled[0] = s.readback_filled[1] = false;
+		if (previous)
+		{
+			s.shown_shared = previous;
+			output.use_frame(s.share->bitmap(*previous), nullptr, s.share->texture(*previous));
+			return true;
+		}
+
+		// the first shared frame: wait for it
 		s.shown_shared = shared;
 		output.use_frame(s.share->bitmap(*shared), [this] () { frame_ready(); }, s.share->texture(*shared));
 		return true;
@@ -664,6 +681,7 @@ bool namcos23_vk::end_frame(pen_t const *palette, u32 colors, u16 const *text, t
 	// show the previous frame, finished by the GPU: s.wait() at the top of
 	// this call waited for it, and the GPU had a whole emulated frame to draw
 	// it, so this does not stall; this frame's image is shown by the next call
+	s.last_shared = nullptr;
 	int const current = s.readback_next;
 	int const previous = current ^ 1;
 	s.readback_next = previous;
