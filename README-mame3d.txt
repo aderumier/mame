@@ -169,12 +169,42 @@ Display
   a background that does not extend past the 4:3 screen (HNG64 menus) is
   stretched with the rest.
 
+Since mame3d 0.289-2670-gf5ad13e
+- Road Burners still ran at about 90% on a cabinet in races (the demo's
+  light scenes are fast, its race scenes were too slow). In races the game
+  waits for room in the Voodoo 2 command FIFO by reading its read pointer
+  in a tight loop: 158,000 reads a frame, each one going through the PCI
+  bridge and the Voodoo. The pointer cannot move before the Voodoo's
+  current operation ends, so a read now lets the CPU skip to that point:
+  242 reads a frame, and race scenes about 40% faster here. The Voodoo
+  also stops asking the scheduler for the time on each register access
+  while its operation is not over. Same pictures; the other Voodoo games
+  (California Speed, Rush, Rush 2049, Thrill Drive 1 and 2, GTI Club 2,
+  Racing Jam) checked.
+
+Since mame3d 0.289-2669-g840e091
+- Road Burners ran at about 90% of full speed on a cabinet. It reads the
+  same areas of its hard disk over and over (each 4 KB block about ten
+  times in two minutes of demo), and MAME decompressed the CHD block every
+  time: about 18% of the host time. Hard disk CHDs now keep up to 256 MB
+  of decompressed blocks in memory, so a block read again is copied, not
+  decompressed again (12.7 s of decompression per 120 emulated seconds
+  down to 3 s). The other hard disk games (California Speed, Rush, Rush
+  2049, Thrill Drive 2, GTI Club 2...) read mostly new blocks and are
+  unchanged.
+
 Since mame3d 0.289-2666-g3704727
 - Games with netlist sound or video (Rally-X, New Rally-X, 280-ZZZAP,
   Speed Freak, Monaco GP, Pong...) crashed at start-up with this MSVC
   build (access violation in the netlist solver). The netlist library
   decoded MSVC member function pointers itself and called its handlers
   with a bad object; it now uses plain member function pointers. Fixed.
+- -video bgfx with -hires3d: California Speed (and at times Road Burners)
+  crashed on its first frame at -hires3d 3. The bgfx upload copied the
+  frame from column 0 of each row, before the start of a frame left in
+  GPU read-back memory when the visible area does not start at column 0.
+  It now copies each row from the first visible column. Fixed for every
+  chip drawn on the GPU.
 - FFBPlugin folder: FFB Arcade Plugin 2.1.0.30 (commit d2cb6af), the one
   on the cabinets: force feedback for Dangerous Curves (its wheel motor
   turns the other way than Side by Side's) and Aqua Jet (air spring
