@@ -1,0 +1,154 @@
+name: Release (mame3d)
+
+# Builds mame3d for Linux and Windows when a mame3d-* tag is pushed on the
+# mame3d_rgs branch (git tag mame3d-0.1 && git push origin mame3d-0.1), and
+# publishes both packages as a GitHub release of that tag.  MAME's own
+# workflows (ci-*.yml...) are disabled on this fork, from the Actions tab.
+
+on:
+  push:
+    tags:
+    - 'mame3d-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # only the mame3d_rgs branch is built: a tag must point at one of its
+  # commits, and a manual run must be started on it
+  check:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: On mame3d_rgs
+      run: |
+        if [ "$GITHUB_REF_TYPE" = tag ]; then
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/mame3d_rgs ||
+            { echo "::error::$GITHUB_REF_NAME is not on the mame3d_rgs branch"; exit 1; }
+        elif [ "$GITHUB_REF_NAME" != mame3d_rgs ]; then
+          echo "::error::run this workflow on the mame3d_rgs branch, not $GITHUB_REF_NAME"; exit 1
+        fi
+
+  build-linux:
+    # Ubuntu 24.04: glibc 2.39, so the binary also runs on Batocera v43
+    # (glibc 2.40). zlib, jpeg, flac, sqlite and expat are MAME's own copies,
+    # linked in, so no library version has to match the target system.
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev libfontconfig-dev libasound2-dev libpipewire-0.3-dev libxinerama-dev libxi-dev libudev-dev
+    - name: Build
+      env:
+        OVERRIDE_CC: gcc
+        OVERRIDE_CXX: g++
+        ARCHOPTS: -U_FORTIFY_SOURCE
+        SUBTARGET: mame
+        USE_QTDEBUG: 0
+        NO_USE_PULSEAUDIO: 1
+        TOOLS: 1
+      run: make -j$(nproc)
+    - name: Validate
+      run: ./mame -validate
+    - name: Package
+      run: |
+        name=mame3d-${GITHUB_REF_NAME//\//-}-linux-x64
+        mkdir -p dist/$name
+        cp mame dist/$name/mame3d
+        cp chdman dist/$name/
+        strip dist/$name/mame3d dist/$name/chdman
+        cp -r artwork bgfx hash language plugins dist/$name/
+        cp uismall.bdf COPYING README-mame3d.txt dist/$name/
+        echo "mame3d: ${GITHUB_REPOSITORY} ${GITHUB_REF_NAME} $(git rev-parse --short=11 HEAD), built on Ubuntu 24.04" > dist/$name/VERSION
+        tar -C dist -cJf $name.tar.xz $name
+    - uses: actions/upload-artifact@v4
+      with:
+        name: linux-x64
+        path: mame3d-*-linux-x64.tar.xz
+        if-no-files-found: error
+
+  build-windows:
+    needs: check
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+    - uses: msys2/setup-msys2@e9898307ac31d1a803454791be09ab9973336e1c # v2.31.1
+      with:
+        msystem: UCRT64
+        install: git make zip mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-llvm
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Build
+      env:
+        OVERRIDE_AR: llvm-ar
+        OVERRIDE_CC: gcc
+        OVERRIDE_CXX: g++
+        ARCHOPTS: -fuse-ld=lld
+        SUBTARGET: mame
+        TOOLS: 1
+      run: make -j$(nproc)
+    - name: Validate
+      run: ./mame.exe -validate
+    - name: Package
+      run: |
+        name=mame3d-${GITHUB_REF_NAME//\//-}-windows-x64
+        mkdir -p dist/$name
+        cp mame.exe dist/$name/mame3d.exe
+        cp chdman.exe dist/$name/
+        strip dist/$name/mame3d.exe dist/$name/chdman.exe
+        cp -r artwork bgfx hash language plugins dist/$name/
+        cp uismall.bdf COPYING README-mame3d.txt dist/$name/
+        echo "mame3d: ${GITHUB_REPOSITORY} ${GITHUB_REF_NAME} $(git rev-parse --short=11 HEAD), built with MSYS2 UCRT64" > dist/$name/VERSION
+        (cd dist && zip -qr9 ../$name.zip $name)
+    - uses: actions/upload-artifact@v4
+      with:
+        name: windows-x64
+        path: mame3d-*-windows-x64.zip
+        if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
+    - name: Publish
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # the notes: the commits since the previous mame3d tag (not GitHub's
+        # generated notes, which would list MAME's own pull requests)
+        prev=$(git describe --tags --abbrev=0 --match 'mame3d-*' HEAD^ 2>/dev/null || true)
+        {
+          echo "mame3d build of \`$(git rev-parse --short=11 HEAD)\` for Linux x64 and Windows x64."
+          echo "See README-mame3d.txt for the supported boards and options."
+          echo
+          if [ -n "$prev" ]; then
+            echo "## Changes since $prev"
+            git log --no-merges --format='- %s (%h)' "$prev..HEAD" | head -200
+          else
+            echo "## Latest changes"
+            git log --no-merges --format='- %s (%h)' -30
+          fi
+        } > notes.md
+        gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md \
+          dist/mame3d-*-linux-x64.tar.xz dist/mame3d-*-windows-x64.zip
