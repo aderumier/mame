@@ -1485,7 +1485,7 @@ void hng64_poly_renderer::drawShaded(polygon *p)
 	{
 		hng64_vk::state const st = { p->flatShade, p->tex4bpp != 0, p->blend, p->texIndex, p->palOffset, p->colorIndex,
 				p->texPageSmall, p->texscrollx, p->texscrolly, p->tex_mask_x, p->tex_mask_y };
-		hng64_vk::vertex v[std::size(p->vert)];
+		hng64_vk::vertex v[std::extent_v<decltype(polygon::vert)>];
 		for (int j = 0; j < p->n; j++)
 		{
 			const polyVert &pv = p->vert[j];
