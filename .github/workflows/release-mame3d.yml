@@ -33,40 +33,67 @@ jobs:
         fi
 
   build-linux:
-    # Ubuntu 24.04: glibc 2.39, so the binary also runs on Batocera v43
-    # (glibc 2.40). zlib, jpeg, flac, sqlite and expat are MAME's own copies,
-    # linked in, so no library version has to match the target system.
+    # Cross-built for Batocera v43 with its own GCC 13.3 and libraries, as
+    # package/batocera/emulators/mame/mame.mk does: the SDK (toolchain, a
+    # trimmed sysroot and SDL2_ttf, which the sysroot lacks) is the asset of
+    # the batocera-v43-sdk release of this repository.
     needs: check
     runs-on: ubuntu-24.04
+    env:
+      SDK_TAG: batocera-v43-sdk
+      SDK_SHA256: 4392f99422943e2211d2361f752d93197f1aa142d1673215933a643513b1647a
     steps:
+    - name: Free disk space
+      run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
-    - name: Install dependencies
+    - name: Install the Batocera v43 SDK
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         sudo apt-get update
-        sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev libfontconfig-dev libasound2-dev libpipewire-0.3-dev libxinerama-dev libxi-dev libudev-dev
+        sudo apt-get install -y pkg-config zstd
+        gh release download "$SDK_TAG" --repo "$GITHUB_REPOSITORY" --pattern 'batocera-v43-x86_64-sdk.tar.zst' --dir "$RUNNER_TEMP"
+        echo "$SDK_SHA256  $RUNNER_TEMP/batocera-v43-x86_64-sdk.tar.zst" | sha256sum -c -
+        tar -C "$RUNNER_TEMP" -I zstd -xf "$RUNNER_TEMP/batocera-v43-x86_64-sdk.tar.zst"
+        rm "$RUNNER_TEMP/batocera-v43-x86_64-sdk.tar.zst"
+        echo "SDK=$RUNNER_TEMP/batocera-v43-x86_64-sdk" >> "$GITHUB_ENV"
     - name: Build
-      env:
-        OVERRIDE_CC: gcc
-        OVERRIDE_CXX: g++
-        ARCHOPTS: -U_FORTIFY_SOURCE
-        SUBTARGET: mame
-        NOWERROR: 1
-        USE_QTDEBUG: 0
-        NO_USE_PULSEAUDIO: 1
-      run: make -j$(nproc)
+      run: |
+        HOST=$SDK
+        STAGING=$HOST/x86_64-buildroot-linux-gnu/sysroot
+        TTF=$SDK/sdl2-ttf
+        T=$HOST/bin/x86_64-buildroot-linux-gnu
+        # gmp, mpfr, mpc and isl of the toolchain itself
+        export LD_LIBRARY_PATH=$HOST/lib
+        PATH="$HOST/bin:$PATH" \
+        SYSROOT="$STAGING" \
+        CFLAGS="--sysroot=$STAGING -I$STAGING/usr/include/pipewire-0.3 -I$STAGING/usr/include/spa-0.2 -I$TTF/include" \
+        LDFLAGS="--sysroot=$STAGING -L$TTF/lib" MPARAM="" \
+        PKG_CONFIG=/usr/bin/pkg-config PKG_CONFIG_SYSROOT_DIR="$STAGING" PKG_CONFIG_LIBDIR="$STAGING/usr/lib/pkgconfig:$STAGING/usr/share/pkgconfig" \
+        make -j$(nproc) linux_x64 \
+          TARGETOS=linux OSD=sdl TARGET=mame SUBTARGET=mame \
+          OVERRIDE_CC="$T-gcc" OVERRIDE_CXX="$T-g++" OVERRIDE_LD="$T-ld" OVERRIDE_AR="$T-ar" OVERRIDE_STRIP="$T-strip" \
+          CROSS_BUILD=1 CROSS_ARCH=x86_64 PLATFORM=x86 PTR64=1 \
+          PRECOMPILE=0 NO_USE_PULSEAUDIO=1 NO_USE_PIPEWIRE=0 USE_WAYLAND=0 NOWERROR=1 NO_USE_PORTAUDIO=1 \
+          USE_SYSTEM_LIB_ZLIB=1 USE_SYSTEM_LIB_JPEG=1 USE_SYSTEM_LIB_FLAC=1 USE_SYSTEM_LIB_SQLITE3=1 USE_SYSTEM_LIB_EXPAT=1 \
+          OPENMP=1 SDL_INSTALL_ROOT="$STAGING/usr" USE_LIBSDL=1 \
+          PYTHON_EXECUTABLE=/usr/bin/python3 USE_QTDEBUG=0 DEBUG=0 IGNORE_GIT=1 REGENIE=1 \
+          ARCHOPTS="-I$TTF/include" LDOPTS="-L$TTF/lib -lasound -lfontconfig" SYMBOLS=0 STRIP_SYMBOLS=1
     - name: Validate
-      run: ./mame -validate
+      # with Batocera's own loader and libraries (glibc 2.40, FLAC 14...)
+      run: |
+        S=$SDK/x86_64-buildroot-linux-gnu/sysroot
+        $S/lib/ld-linux-x86-64.so.2 --library-path "$S/usr/lib:$S/lib:$SDK/sdl2-ttf/lib" ./mame -validate
     - name: Package
       run: |
         name=mame3d-${GITHUB_REF_NAME//\//-}-linux-x64
         mkdir -p dist/$name
         cp mame dist/$name/mame3d
-        strip dist/$name/mame3d
         cp -r artwork bgfx hash language plugins dist/$name/
         cp uismall.bdf COPYING README-mame3d.txt dist/$name/
-        echo "mame3d: ${GITHUB_REPOSITORY} ${GITHUB_REF_NAME} $(git rev-parse --short=11 HEAD), built on Ubuntu 24.04" > dist/$name/VERSION
+        echo "mame3d: ${GITHUB_REPOSITORY} ${GITHUB_REF_NAME} $(git rev-parse --short=11 HEAD), built against batocera v43 sysroot" > dist/$name/VERSION
         tar -C dist -cJf $name.tar.xz $name
     - uses: actions/upload-artifact@v4
       with:
@@ -137,7 +164,7 @@ jobs:
         # generated notes, which would list MAME's own pull requests)
         prev=$(git describe --tags --abbrev=0 --match 'mame3d-*' HEAD^ 2>/dev/null || true)
         {
-          echo "mame3d build of \`$(git rev-parse --short=11 HEAD)\` for Linux x64 and Windows x64."
+          echo "mame3d build of \`$(git rev-parse --short=11 HEAD)\` for Linux x64 (Batocera v43: its GCC 13.3 and libraries) and Windows x64."
           echo "See README-mame3d.txt for the supported boards and options."
           echo
           if [ -n "$prev" ]; then
