@@ -54,7 +54,6 @@ jobs:
         SUBTARGET: mame
         USE_QTDEBUG: 0
         NO_USE_PULSEAUDIO: 1
-        TOOLS: 1
       run: make -j$(nproc)
     - name: Validate
       run: ./mame -validate
@@ -63,8 +62,7 @@ jobs:
         name=mame3d-${GITHUB_REF_NAME//\//-}-linux-x64
         mkdir -p dist/$name
         cp mame dist/$name/mame3d
-        cp chdman dist/$name/
-        strip dist/$name/mame3d dist/$name/chdman
+        strip dist/$name/mame3d
         cp -r artwork bgfx hash language plugins dist/$name/
         cp uismall.bdf COPYING README-mame3d.txt dist/$name/
         echo "mame3d: ${GITHUB_REPOSITORY} ${GITHUB_REF_NAME} $(git rev-parse --short=11 HEAD), built on Ubuntu 24.04" > dist/$name/VERSION
@@ -96,7 +94,6 @@ jobs:
         OVERRIDE_CXX: g++
         ARCHOPTS: -fuse-ld=lld
         SUBTARGET: mame
-        TOOLS: 1
       run: make -j$(nproc)
     - name: Validate
       run: ./mame.exe -validate
@@ -105,8 +102,7 @@ jobs:
         name=mame3d-${GITHUB_REF_NAME//\//-}-windows-x64
         mkdir -p dist/$name
         cp mame.exe dist/$name/mame3d.exe
-        cp chdman.exe dist/$name/
-        strip dist/$name/mame3d.exe dist/$name/chdman.exe
+        strip dist/$name/mame3d.exe
         cp -r artwork bgfx hash language plugins dist/$name/
         cp uismall.bdf COPYING README-mame3d.txt dist/$name/
         echo "mame3d: ${GITHUB_REPOSITORY} ${GITHUB_REF_NAME} $(git rev-parse --short=11 HEAD), built with MSYS2 UCRT64" > dist/$name/VERSION
