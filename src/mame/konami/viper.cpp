@@ -2758,6 +2758,22 @@ void viper_state::machine_start()
 	/* set conservative DRC options */
 	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS);
 
+	// Idle loops: charge extra cycles on each pass so a game waiting for an
+	// interrupt costs less host time.  The DRC only applies a hotspot when the
+	// opcode at that PC matches, so a wrong address for a clone is harmless.
+	static const struct { const char *name; offs_t pc; uint32_t opcode; uint32_t cycles; } idle_loops[] =
+	{
+		{ "gticlub2", 0x00045ebc, 0x33180001, 250 }, // OS task dispatcher, 6 slots
+		{ "thrild2",  0x0004c1e4, 0x33180001, 250 }, // same dispatcher
+		{ "jpark3",   0x000b13cc, 0x33180001, 250 }, // same dispatcher
+		{ "code1d",   0x000a2578, 0x881e000e, 200 }, // lbz/extsb./bne flag poll
+		{ "sscopex",  0x000b1eb8, 0x881f000b, 200 }, // lbz/extsb./beq flag poll
+		{ "sscopefh", 0x010ada08, 0x2c030000, 200 }, // bl status / cmpi / beq poll
+	};
+	for (const auto &l : idle_loops)
+		if (!strcmp(system().name, l.name) || !strcmp(system().parent, l.name))
+			m_maincpu->ppcdrc_add_hotspot(l.pc, l.opcode, l.cycles);
+
 	/* configure fast RAM regions for DRC */
 	m_maincpu->ppcdrc_add_fastram(0x00000000, 0x00ffffff, false, m_workram);
 
