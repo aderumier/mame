@@ -3035,6 +3035,11 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			return true;
 
 		case 0x12:  // Bx
+			// "b ." (unconditional branch to itself, no link) only ends on an
+			// interrupt: burn the rest of the timeslice instead of spinning one
+			// cycle at a time through the dispatcher.
+			if (!(op & M_LK) && desc->targetpc == desc->pc)
+				UML_MOV(block, mem(&m_core->icount), 0);                                   // mov     [icount],0
 			generate_branch(block, compiler, desc, 0, op & M_LK);                      // <branch>
 			return true;
 
