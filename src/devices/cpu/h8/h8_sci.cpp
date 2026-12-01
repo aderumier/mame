@@ -80,7 +80,7 @@ h8_sci_device::h8_sci_device(const machine_config &mconfig, const char *tag, dev
 	m_external_to_internal_ratio(0), m_internal_to_external_ratio(0), m_sync_timer(nullptr), m_id(0), m_eri_int(0), m_rxi_int(0), m_txi_int(0), m_tei_int(0),
 	m_tx_state(0), m_rx_state(0), m_tx_bit(0), m_rx_bit(0), m_clock_state(0), m_tx_parity(0), m_rx_parity(0), m_tx_clock_counter(0), m_rx_clock_counter(0),
 	m_clock_mode(INTERNAL_ASYNC), m_ext_clock_value(false), m_rx_value(true),
-	m_rdr(0), m_tdr(0), m_smr(0), m_scr(0), m_ssr(0), m_ssr_read(0), m_brr(0), m_rsr(0), m_tsr(0), m_clock_event(0), m_divider(0)
+	m_rdr(0), m_tdr(0), m_smr(0), m_scr(0), m_ssr(0), m_ssr_read(0), m_brr(0), m_rsr(0), m_tsr(0), m_clock_event(0), m_divider(0), m_clock_last(0), m_clock_skip(1), m_rx_change_time{}, m_rx_change_prev{}, m_rx_change_head(0)
 {
 	m_external_clock_period = attotime::never;
 }
@@ -348,6 +348,11 @@ void h8_sci_device::device_start()
 	save_item(NAME(m_clock_event));
 	save_item(NAME(m_clock_step));
 	save_item(NAME(m_divider));
+	save_item(NAME(m_clock_last));
+	save_item(NAME(m_clock_skip));
+	save_item(NAME(m_rx_change_time));
+	save_item(NAME(m_rx_change_prev));
+	save_item(NAME(m_rx_change_head));
 }
 
 void h8_sci_device::device_reset()
@@ -367,6 +372,9 @@ void h8_sci_device::device_reset()
 	m_clock_state = 0;
 	m_clock_mode = INTERNAL_ASYNC;
 	m_clock_event = 0;
+	m_clock_last = 0;
+	m_clock_skip = 1;
+	std::fill(std::begin(m_rx_change_time), std::end(m_rx_change_time), 0);
 	clock_update();
 	m_ext_clock_value = true;
 	m_tx_clock_counter = 0;
@@ -387,9 +395,23 @@ void h8_sci_device::do_rx_w(int state)
 		return;
 	}
 
-	if(state != m_rx_value && (m_clock_state & CLK_RX))
-		if(m_rx_clock_counter == 1 || m_rx_clock_counter == 15)
+	const u64 now = line_time();
+	if(state != m_rx_value) {
+		m_rx_change_head = (m_rx_change_head + 1) % RX_HISTORY;
+		m_rx_change_time[m_rx_change_head] = now;
+		m_rx_change_prev[m_rx_change_head] = m_rx_value;
+	}
+
+	if(state != m_rx_value && (m_clock_state & CLK_RX)) {
+		const bool timed = clock_timed() && m_clock_event;
+		if(timed)
+			clock_catch_up(now);
+		if(m_rx_clock_counter == 1 || m_rx_clock_counter == 15) {
 			m_rx_clock_counter = 0;
+			if(timed)
+				clock_schedule();
+		}
+	}
 
 	if(m_rx_state == ST_IDLE && !(m_smr & SMR_CA) && (m_scr & SCR_RE) && m_rx_value && !state)
 		rx_start();
@@ -424,6 +446,16 @@ u64 h8_sci_device::internal_update(u64 current_time)
 	if(!m_clock_event || current_time < m_clock_event)
 		return m_clock_event;
 
+	// the skipped ticks only advance the counters
+	if(m_clock_skip > 1) {
+		if(m_clock_state & CLK_TX)
+			m_tx_clock_counter = (m_tx_clock_counter + m_clock_skip - 1) & 15;
+		if(m_clock_state & CLK_RX)
+			m_rx_clock_counter = (m_rx_clock_counter + m_clock_skip - 1) & 15;
+	}
+	m_clock_last = m_clock_event;
+	m_clock_skip = 0;
+
 	if(m_clock_mode == INTERNAL_ASYNC || m_clock_mode == INTERNAL_ASYNC_OUT || m_clock_mode == EXTERNAL_RATE_ASYNC) {
 		if(m_clock_state & CLK_TX)
 			tx_async_tick();
@@ -437,17 +469,12 @@ u64 h8_sci_device::internal_update(u64 current_time)
 	}
 
 	if(m_clock_state) {
-		if(m_clock_step)
-			m_clock_event += m_clock_step;
-		else if(m_clock_mode == EXTERNAL_RATE_ASYNC || m_clock_mode == EXTERNAL_RATE_SYNC)
-			m_clock_event = u64(u64(m_clock_event * m_internal_to_external_ratio + 1) * m_external_to_internal_ratio + 1);
-		else
-			m_clock_event = 0;
-
-		if(m_clock_event) {
-			if(s64 ticks = m_clock_event - m_cpu->now_as_cycles(); ticks >= 0LL)
-				m_sync_timer->adjust(attotime::from_ticks(ticks, m_cpu->system_clock()));
-			m_cpu->internal_update();
+		// a tick handler may have restarted the clock and scheduled it already
+		if(!m_clock_skip) {
+			if(clock_timed())
+				clock_schedule();
+			else
+				m_clock_event = 0;
 		}
 
 	} else if(!m_clock_state) {
@@ -461,8 +488,94 @@ u64 h8_sci_device::internal_update(u64 current_time)
 
 void h8_sci_device::notify_standby(int state)
 {
-	if(!state && m_clock_event)
+	if(!state && m_clock_event) {
 		m_clock_event += m_cpu->total_cycles() - m_cpu->standby_time();
+		m_clock_last += m_cpu->total_cycles() - m_cpu->standby_time();
+	}
+}
+
+bool h8_sci_device::rx_value_at(u64 time) const
+{
+	// undo the changes made after that time
+	bool value = m_rx_value;
+	for(int i = 0, j = m_rx_change_head; i != RX_HISTORY; i++, j = (j + RX_HISTORY - 1) % RX_HISTORY) {
+		if(m_rx_change_time[j] <= time)
+			break;
+		value = m_rx_change_prev[j];
+	}
+	return value;
+}
+
+u64 h8_sci_device::line_time() const
+{
+	// The time of a line change, or of a register write, in cycles of this cpu: the local time of the device
+	// running now (the other end of the link, or this cpu), not the start of the timeslice. The bit sampling
+	// relies on it since the clock no longer cuts the timeslices on every tick.
+	u64 now = m_cpu->now_as_cycles();
+	if(device_execute_interface *exec = machine().scheduler().currently_executing()) {
+		const attotime base = machine().time();
+		const attotime local = exec->local_time();
+		if(local > base)
+			now += (local - base).as_ticks(m_cpu->system_clock());
+	}
+	return now;
+}
+
+bool h8_sci_device::clock_timed() const
+{
+	return m_clock_mode == INTERNAL_ASYNC || m_clock_mode == INTERNAL_ASYNC_OUT || m_clock_mode == INTERNAL_SYNC_OUT ||
+		m_clock_mode == EXTERNAL_RATE_ASYNC || m_clock_mode == EXTERNAL_RATE_SYNC;
+}
+
+bool h8_sci_device::clock_skippable() const
+{
+	// the clock outputs toggle on every half bit, and sync mode steps on every tick
+	return m_clock_mode == INTERNAL_ASYNC || m_clock_mode == EXTERNAL_RATE_ASYNC;
+}
+
+u64 h8_sci_device::clock_tick_time(u64 base, u32 ticks) const
+{
+	if(m_clock_step)
+		return base + ticks * m_clock_step;
+	return u64(u64(base * m_internal_to_external_ratio + ticks) * m_external_to_internal_ratio + 1);
+}
+
+void h8_sci_device::clock_catch_up(u64 now)
+{
+	// apply the skipped ticks that are already past to the counters (never the pending event's own tick)
+	if(m_clock_skip <= 1 || now <= m_clock_last)
+		return;
+	u32 ticks = m_clock_step ? u32(std::min<u64>((now - m_clock_last) / m_clock_step, m_clock_skip - 1)) : 0;
+	if(!m_clock_step) {
+		while(ticks < m_clock_skip - 1 && clock_tick_time(m_clock_last, ticks + 1) <= now)
+			ticks++;
+	}
+	if(!ticks)
+		return;
+	if(m_clock_state & CLK_TX)
+		m_tx_clock_counter = (m_tx_clock_counter + ticks) & 15;
+	if(m_clock_state & CLK_RX)
+		m_rx_clock_counter = (m_rx_clock_counter + ticks) & 15;
+	m_clock_last = clock_tick_time(m_clock_last, ticks);
+	m_clock_skip -= ticks;
+}
+
+void h8_sci_device::clock_schedule()
+{
+	// the next tick that does something: tx steps when its counter wraps to 0, rx when it reaches 8
+	u32 ticks = 1;
+	if(clock_skippable()) {
+		ticks = 16;
+		if(m_clock_state & CLK_TX)
+			ticks = std::min<u32>(ticks, ((15 - m_tx_clock_counter) & 15) + 1);
+		if(m_clock_state & CLK_RX)
+			ticks = std::min<u32>(ticks, ((7 - m_rx_clock_counter) & 15) + 1);
+	}
+	m_clock_skip = ticks;
+	m_clock_event = clock_tick_time(m_clock_last, ticks);
+	if(s64 delta = m_clock_event - m_cpu->now_as_cycles(); delta >= 0LL)
+		m_sync_timer->adjust(attotime::from_ticks(delta, m_cpu->system_clock()));
+	m_cpu->internal_update();
 }
 
 void h8_sci_device::clock_start(int mode)
@@ -471,14 +584,22 @@ void h8_sci_device::clock_start(int mode)
 	if(m_clock_state & mode)
 		return;
 
+	// the other direction is running: bring its counter up to date before rescheduling
+	const bool running = m_clock_state != 0;
+	if(running && clock_timed() && m_clock_event)
+		clock_catch_up(mode == CLK_TX ? m_cpu->total_cycles() : line_time());
+
 	if(mode == CLK_TX)
 		m_tx_clock_counter = 15;
 	else
 		m_rx_clock_counter = 15;
 
 	m_clock_state |= mode;
-	if(m_clock_state != mode)
+	if(running) {
+		if(clock_timed() && m_clock_event)
+			clock_schedule();
 		return;
+	}
 
 	m_clock_step = 0;
 
@@ -488,20 +609,18 @@ void h8_sci_device::clock_start(int mode)
 	case INTERNAL_SYNC_OUT: {
 		LOGMASKED(LOG_CLOCK, "Starting internal clock\n");
 		m_clock_step = m_divider;
-		u64 now = mode == CLK_TX ? m_cpu->total_cycles() : m_cpu->now_as_cycles();
-		m_clock_event = (now / m_clock_step + 1) * m_clock_step;
-		m_sync_timer->adjust(attotime::from_ticks(m_clock_event - now, m_cpu->system_clock()));
-		m_cpu->internal_update();
+		u64 now = mode == CLK_TX ? m_cpu->total_cycles() : line_time();
+		m_clock_last = (now / m_clock_step) * m_clock_step;
+		clock_schedule();
 		break;
 	}
 
 	case EXTERNAL_RATE_ASYNC:
 	case EXTERNAL_RATE_SYNC: {
 		LOGMASKED(LOG_CLOCK, "Simulating external clock (%s)\n", m_clock_mode == EXTERNAL_RATE_ASYNC ? "async" : "sync");
-		u64 now = mode == CLK_TX ? m_cpu->total_cycles() : m_cpu->now_as_cycles();
-		m_clock_event = u64(u64(now * m_internal_to_external_ratio + 1) * m_external_to_internal_ratio + 1);
-		m_sync_timer->adjust(attotime::from_ticks(m_clock_event - now, m_cpu->system_clock()));
-		m_cpu->internal_update();
+		u64 now = mode == CLK_TX ? m_cpu->total_cycles() : line_time();
+		m_clock_last = now;
+		clock_schedule();
 		break;
 	}
 
@@ -729,10 +848,12 @@ void h8_sci_device::rx_async_tick()
 
 void h8_sci_device::rx_async_step()
 {
+	// the line at the sample tick when the clock skips ticks (see rx_value_at)
+	const bool rx_value = clock_skippable() ? rx_value_at(m_clock_last) : m_rx_value;
 	LOGMASKED(LOG_STATE, "rx_async_step state=%s bit=%d\n", state_names[m_rx_state], m_rx_bit);
 	switch(m_rx_state) {
 	case ST_START:
-		if(m_rx_value) {
+		if(rx_value) {
 			m_rx_state = ST_IDLE;
 			clock_stop(CLK_RX);
 			break;
@@ -743,7 +864,7 @@ void h8_sci_device::rx_async_step()
 
 	case ST_BIT:
 		m_rsr >>= 1;
-		if(m_rx_value) {
+		if(rx_value) {
 			m_rx_parity = !m_rx_parity;
 			m_rsr |= (m_smr & (SMR_CA|SMR_CHR)) == SMR_CHR ? 0x40 : 0x80;
 		}
@@ -760,7 +881,7 @@ void h8_sci_device::rx_async_step()
 		break;
 
 	case ST_PARITY:
-		m_rx_parity ^= m_rx_value;
+		m_rx_parity ^= rx_value;
 		assert(m_rx_bit == 1);
 		m_rx_state = ST_STOP;
 		m_rx_bit = 1;
@@ -768,7 +889,7 @@ void h8_sci_device::rx_async_step()
 
 	case ST_STOP:
 		assert(m_rx_bit == 1);
-		if(!m_rx_value)
+		if(!rx_value)
 			m_ssr |= SSR_FER;
 		else if((m_smr & SMR_PE) && m_rx_parity)
 			m_ssr |= SSR_PER;

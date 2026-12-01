@@ -120,6 +120,20 @@ protected:
 	u8 m_rdr, m_tdr, m_smr, m_scr, m_ssr, m_ssr_read, m_brr, m_rsr, m_tsr;
 	u64 m_clock_event, m_clock_step, m_divider;
 
+	// The timed clocks (internal, or external at a known rate) schedule their event directly on the next tick
+	// that does something, rather than on every tick: in async mode, the bit steps happen on one tick in 16.
+	// m_clock_last is the time of the last tick applied to the counters, m_clock_skip the number of ticks
+	// from it to m_clock_event (the ticks in between only advance the counters).
+	u64 m_clock_last;
+	u32 m_clock_skip;
+
+	// The recent rx line changes, so that a bit is sampled at its own tick even when this cpu reaches that tick
+	// before or after the other end of the link changed the line, within a timeslice.
+	static constexpr int RX_HISTORY = 16;
+	u64 m_rx_change_time[RX_HISTORY];
+	bool m_rx_change_prev[RX_HISTORY];
+	int m_rx_change_head;
+
 	std::string m_last_clock_message;
 
 	void device_start() override ATTR_COLD;
@@ -128,6 +142,13 @@ protected:
 	TIMER_CALLBACK_MEMBER(sync_tick);
 
 	void clock_start(int mode);
+	u64 line_time() const;
+	bool rx_value_at(u64 time) const;
+	bool clock_timed() const;
+	bool clock_skippable() const;
+	u64 clock_tick_time(u64 base, u32 ticks) const;
+	void clock_catch_up(u64 now);
+	void clock_schedule();
 	void clock_stop(int mode);
 	void clock_update();
 
