@@ -849,6 +849,7 @@ private:
 	optional_ioport_array<4> m_io_ppp_sensors;
 	required_device_array<dmadac_sound_device, 2> m_dmadac;
 
+protected:
 	// Silent Scope rifle: its two potentiometers through an ADC12138, whose
 	// serial lines are bits of 0xffe20000 (writes) and 0xffe28000 (reads)
 	optional_ioport m_rifle_x;
@@ -876,6 +877,8 @@ class viper_subscreen_state : public viper_state
 public:
 	viper_subscreen_state(const machine_config &mconfig, device_type type, const char *tag)
 		: viper_state(mconfig, type, tag)
+		, m_scope_view(*this, "SCOPE")
+		, m_scope_config(*this, "SCOPE_CFG")
 	{}
 
 protected:
@@ -884,6 +887,15 @@ protected:
 private:
 	std::unique_ptr<bitmap_rgb32> m_voodoo_buf;
 	std::unique_ptr<bitmap_rgb32> m_ttl_buf;
+
+	// Silent Scope: the picture of the scope's own screen (the TV out),
+	// drawn as a lens over the main screen where the rifle aims
+	optional_ioport m_scope_view;
+	optional_ioport m_scope_config;
+	bitmap_rgb32 m_scope_frame;
+	bool m_scope_valid = false;
+	bool scope_shown();
+	void draw_scope(bitmap_rgb32 &dest, const rectangle &clip, const rectangle &visarea, s32 originx, s32 originy, float scale);
 };
 
 uint32_t viper_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
@@ -924,15 +936,96 @@ void viper_subscreen_state::video_start()
 // TODO: we need to read the secondary TV out for nothing atm, otherwise sscopefh (at least) will hang (???)
 uint32_t viper_subscreen_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	// the frames in between show the TV out (the scope's own screen, not
-	// emulated): drawing them, even unseen, would replace the -hires3d frame,
-	// which the display then shows every other frame
+	// the frames in between show the TV out (the scope's own screen):
+	// drawing them as the main screen, even unseen, would replace the -hires3d
+	// frame, which the display then shows every other frame; Silent Scope
+	// keeps the picture for the lens over the main screen
+	bool const shown = scope_shown();
 	if (!(screen.frame_number() & 1))
+	{
+		if (shown && (cliprect.max_y == screen.visible_area().max_y))
+			m_scope_valid = m_voodoo->overlay_frame(m_scope_frame);
 		return UPDATE_HAS_NOT_CHANGED;
+	}
 	m_voodoo->update(*m_voodoo_buf, cliprect);
-
 	copybitmap(bitmap, *m_voodoo_buf, 0, 0, cliprect.min_x, cliprect.min_y, cliprect);
+
+	if (shown && m_scope_valid)
+	{
+		draw_scope(bitmap, cliprect, screen.visible_area(), 0, 0, 1.0f);
+		// -hires3d: over the high-resolution frame too, at its resolution
+		hires3d_output *const hires = m_voodoo->hires();
+		if (hires)
+		{
+			rectangle const hclip = hires->scaled(cliprect);
+			rectangle const origin = hires->scaled(rectangle(0, 0, 0, 0));
+			draw_scope(hires->frame_bitmap(), hclip, screen.visible_area(), origin.min_x, origin.min_y, float(hires->scale()));
+		}
+	}
 	return 0;
+}
+
+
+/*
+    Silent Scope: the player looks through the rifle's scope, a small
+    screen fed by the TV out, which the game alternates with the main screen
+    (overlay_frame() gives it). As in other emulators of the cabinet, it is
+    drawn as a round lens centred where the rifle aims, while the View Scope
+    button is held (or always, or never: Scope View setting).
+*/
+
+bool viper_subscreen_state::scope_shown()
+{
+	if (!m_rifle_x.found() || !m_scope_view.found() || !m_scope_config.found())
+		return false;
+	switch (m_scope_config->read() & 3)
+	{
+		case 0: return BIT(m_scope_view->read(), 0);    // while held
+		case 1: return true;                            // always
+		default: return false;
+	}
+}
+
+void viper_subscreen_state::draw_scope(bitmap_rgb32 &dest, const rectangle &clip, const rectangle &visarea, s32 originx, s32 originy, float scale)
+{
+	// the lens in the scope's picture (286 x 256, it is round on the scope's
+	// screen, whose pixels are taller)
+	s32 const sw = m_scope_frame.width(), sh = m_scope_frame.height();
+	float const lens_cx = sw * (142.5f / 286.0f), lens_cy = sh * (138.5f / 256.0f);
+	float const lens_rx = sw * (120.0f / 286.0f), lens_ry = sh * (105.0f / 256.0f);
+
+	// on the main screen: centred on the aim, about half the screen high
+	float const aimx = (m_rifle_x->read() & 0x7ff) * (visarea.width() / 2047.0f);
+	float const aimy = (m_rifle_y->read() & 0x7ff) * (visarea.height() / 2047.0f);
+	float const radius = visarea.height() * 0.26f * scale;
+	float const cx = originx + aimx * scale, cy = originy + aimy * scale;
+
+	s32 const top = std::max<s32>(clip.min_y, s32(cy - radius));
+	s32 const bottom = std::min<s32>(clip.max_y, s32(cy + radius));
+	s32 const left = std::max<s32>(clip.min_x, s32(cx - radius));
+	s32 const right = std::min<s32>(clip.max_x, s32(cx + radius));
+	float const r2 = radius * radius;
+	float const edge2 = (radius - 1.5f * scale) * (radius - 1.5f * scale);
+	for (s32 y = top; y <= bottom; y++)
+	{
+		u32 *const row = &dest.pix(y);
+		float const dy = (y + 0.5f) - cy;
+		for (s32 x = left; x <= right; x++)
+		{
+			float const dx = (x + 0.5f) - cx;
+			float const d2 = dx * dx + dy * dy;
+			if (d2 > r2)
+				continue;
+			if (d2 > edge2)
+			{
+				row[x] = rgb_t::black();    // the rim
+				continue;
+			}
+			s32 const sx = std::clamp<s32>(s32(lens_cx + dx / radius * lens_rx), 0, sw - 1);
+			s32 const sy = std::clamp<s32>(s32(lens_cy + dy / radius * lens_ry), 0, sh - 1);
+			row[x] = m_scope_frame.pix(sy, sx) | 0xff000000;
+		}
+	}
 }
 
 static inline uint64_t read64be_with_32sle_device_handler(read32s_delegate handler, offs_t offset, uint64_t mem_mask)
@@ -2321,6 +2414,18 @@ INPUT_PORTS_START( sscope_rifle )
 
 	PORT_START("RIFLE_Y")
 	PORT_BIT( 0x7ff, 0x400, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x000, 0x7ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(15)
+
+	// looking through the scope: its screen as a lens over the main screen
+	PORT_START("SCOPE")
+	// the right mouse button too (MAME's mouse button 2; button 2 defaults to
+	// mouse button 3, the middle one)
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON2 ) PORT_NAME("View Scope") PORT_CODE(KEYCODE_LALT) PORT_CODE(MOUSECODE_BUTTON2) PORT_CODE(MOUSECODE_BUTTON3) PORT_CODE(GUNCODE_BUTTON2)
+
+	PORT_START("SCOPE_CFG")
+	PORT_CONFNAME( 0x03, 0x00, "Scope View" )
+	PORT_CONFSETTING( 0x00, "While View Scope is held" )
+	PORT_CONFSETTING( 0x01, "Always" )
+	PORT_CONFSETTING( 0x02, DEF_STR( Off ) )
 INPUT_PORTS_END
 
 INPUT_PORTS_START( sscopefh )

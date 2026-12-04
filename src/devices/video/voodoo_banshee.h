@@ -69,6 +69,11 @@ public:
 	// video update
 	virtual int update(bitmap_rgb32 &bitmap, const rectangle &cliprect) override;
 
+	// the buffer shown, as the video overlay scans it (its stride, width and
+	// height), at the native resolution: the frames a game sends to a second
+	// output (Silent Scope's scope) are not the 3D layout; false if none
+	bool overlay_frame(bitmap_rgb32 &dest);
+
 protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;

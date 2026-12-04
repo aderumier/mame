@@ -437,6 +437,48 @@ int voodoo_banshee_device::update(bitmap_rgb32 &bitmap, const rectangle &cliprec
 
 
 //-------------------------------------------------
+//  overlay_frame - copy the buffer shown as the
+//  video overlay scans it
+//-------------------------------------------------
+
+bool voodoo_banshee_device::overlay_frame(bitmap_rgb32 &dest)
+{
+	u32 const start = m_io_regs.read(banshee_io_regs::vidOverlayStartCoords);
+	u32 const end = m_io_regs.read(banshee_io_regs::vidOverlayEndScreenCoord);
+	u32 const strides = m_io_regs.read(banshee_io_regs::vidDesktopOverlayStride);
+	u32 const width_reg = m_io_regs.read(banshee_io_regs::vidOverlayDudxOffsetSrcWidth);
+
+	// overlay stride in 128-byte tiles (the tiled buffers of the 3D), fetch
+	// width in bytes, rows from the window on the screen
+	u32 const stride = BIT(strides, 16, 15) * 128;
+	s32 const width = BIT(width_reg, 19, 13) / 2;
+	s32 const height = s32(BIT(end, 12, 12)) - s32(BIT(start, 12, 12)) + 1;
+	u32 const base = m_rgboffs[m_frontbuf];
+	if ((stride == 0) || (width <= 0) || (height <= 0) || (base == ~0U) || (u64(base) + u64(stride) * height > u64(m_fbmask) + 1))
+		return false;
+
+	// the pixels may only be on the GPU
+	if (operation_pending())
+		flush_fifos(machine().time());
+	m_renderer->wait("overlay_frame");
+	if (m_vk && !hires_native_fetch(base, stride * height))
+		hires_native_read();
+
+	if ((dest.width() != width) || (dest.height() != height))
+		dest.allocate(width, height);
+	rgb_t const *const pens = BIT(m_io_regs.read(banshee_io_regs::vidProcCfg), 11) ? m_shared->rgb565 : &m_pen[0];
+	for (s32 y = 0; y < height; y++)
+	{
+		u16 const *const src = reinterpret_cast<u16 const *>(m_fbram + base + y * stride);
+		u32 *const dst = &dest.pix(y);
+		for (s32 x = 0; x < width; x++)
+			dst[x] = pens[src[x]];
+	}
+	return true;
+}
+
+
+//-------------------------------------------------
 //  device_start - device startup
 //-------------------------------------------------
 
