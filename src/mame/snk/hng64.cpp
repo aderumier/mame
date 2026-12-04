@@ -2210,6 +2210,24 @@ void hng64_state::machine_start()
 	/* set the fastest DRC options */
 	m_maincpu->mips3drc_set_options(MIPS3DRC_FASTEST_OPTIONS + MIPS3DRC_STRICT_VERIFY);
 
+	// Idle loops: the games wait for the vblank interrupt polling a flag in
+	// RAM; charging extra cycles on each pass leaves the host time to the other
+	// CPUs and the video. The DRC only applies a hotspot when the opcode at that
+	// PC matches, so a wrong address for a clone is harmless.
+	static const struct { const char *name; offs_t pc; u32 opcode; u32 cycles; } idle_loops[] =
+	{
+		{ "roadedge", 0x800389f0, 0x8f821ca8, 250 }, // lw $v0,0x1ca8($gp) / bnez
+		{ "sams64",   0x800c1dd4, 0x8c620000, 250 }, // lw $v0,0($v1) / bnez, counting the passes
+		{ "xrally",   0x800136d8, 0x8f8224c8, 250 }, // lw $v0,0x24c8($gp) / bnez
+		{ "bbust2",   0x80012fc0, 0x8f8224f8, 250 }, // lw $v0,0x24f8($gp) / bnez
+		{ "sams64_2", 0x8010303c, 0x8c620000, 250 }, // lw $v0,0($v1) / bnez, counting the passes
+		{ "fatfurwa", 0x80068124, 0x96020000, 250 }, // lhu $v0,0($s0) / bnez, drawing random numbers
+		{ "buriki",   0x800080f0, 0x97822c16, 250 }, // lhu $v0,0x2c16($gp) / bnez
+	};
+	for (const auto &l : idle_loops)
+		if (!strcmp(system().name, l.name) || !strcmp(system().parent, l.name))
+			m_maincpu->mips3drc_add_hotspot(l.pc, l.opcode, l.cycles);
+
 	/* configure fast RAM regions */
 	m_maincpu->add_fastram(0x00000000, 0x00ffffff, false, m_mainram);
 	m_maincpu->add_fastram(0x04000000, 0x05ffffff, true, m_cart);
@@ -2256,8 +2274,6 @@ void hng64_state::machine_start()
 
 	save_item(NAME(m_screen_dis));
 
-	save_item(NAME(m_old_animmask));
-	save_item(NAME(m_old_animbits));
 	save_item(NAME(m_old_tileflags));
 
 	save_item(NAME(m_port7));

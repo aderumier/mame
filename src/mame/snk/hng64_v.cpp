@@ -36,20 +36,26 @@
 
 void hng64_state::mark_all_tiles_dirty(int tilemap)
 {
-	m_tilemap[tilemap].m_tilemap_8x8->mark_all_dirty();
-	m_tilemap[tilemap].m_tilemap_16x16->mark_all_dirty();
-	m_tilemap[tilemap].m_tilemap_16x16_alt->mark_all_dirty();
+	for (auto &slot : m_tilemap_slots)
+	{
+		slot[tilemap].m_tilemap_8x8->mark_all_dirty();
+		slot[tilemap].m_tilemap_16x16->mark_all_dirty();
+		slot[tilemap].m_tilemap_16x16_alt->mark_all_dirty();
+	}
 }
 
 void hng64_state::mark_tile_dirty(int tilemap, int tile_index)
 {
-	m_tilemap[tilemap].m_tilemap_8x8->mark_tile_dirty(tile_index);
-	m_tilemap[tilemap].m_tilemap_16x16->mark_tile_dirty(tile_index);
-	m_tilemap[tilemap].m_tilemap_16x16_alt->mark_tile_dirty(tile_index);
+	for (auto &slot : m_tilemap_slots)
+	{
+		slot[tilemap].m_tilemap_8x8->mark_tile_dirty(tile_index);
+		slot[tilemap].m_tilemap_16x16->mark_tile_dirty(tile_index);
+		slot[tilemap].m_tilemap_16x16_alt->mark_tile_dirty(tile_index);
+	}
 }
 
 // pppppppp ffattttt tttttttt tttttttt
-template <u8 Which, u8 Size>
+template <u8 Which, u8 Size, int Slot>
 TILE_GET_INFO_MEMBER(hng64_state::get_tile_info)
 {
 	const u16 tilemapinfo = get_tileregs(Which);
@@ -59,11 +65,9 @@ TILE_GET_INFO_MEMBER(hng64_state::get_tile_info)
 	const u32 pal = (tileno & 0xff000000) >> 24;
 	const int flip =(tileno & 0x00c00000) >> 22;
 
+	// animated tile: in the animation state of this slot
 	if (BIT(tileno, 21))
-	{
-		if (BIT(m_videoregs[0x01], 16))
-			tileno = (tileno & m_videoregs[0x0b]) | m_videoregs[0x0c];
-	}
+		tileno = (tileno & m_anim_slot[Slot].mask) | m_anim_slot[Slot].bits;
 
 	tileno &= 0x1fffff;
 
@@ -95,7 +99,12 @@ TILE_GET_INFO_MEMBER(hng64_state::get_tile_info)
 void hng64_state::videoram_w(offs_t offset, u32 data, u32 mem_mask)
 {
 	const int realoff = (offset * 4);
+	const u32 old = m_videoram[offset];
 	COMBINE_DATA(&m_videoram[offset]);
+
+	// the games rewrite whole tilemaps: only a changed tile is drawn again
+	if (m_videoram[offset] == old)
+		return;
 
 	if ((realoff >= 0) && (realoff < 0x10000))
 	{
@@ -143,15 +152,43 @@ static inline u32 layer_alpha_blend(u32 d, u32 s, u8 level)
 	return alpha_blend_r32(d, s, level) | (((a == 0xff) ? a : (a >> 1)) << 24);
 }
 
-#define HNG64_ROZ_PLOT_PIXEL(INPUT_VAL) \
-do { \
-	if (drawformat == 1) \
-		*dest = clut[INPUT_VAL] | 0xff000000; \
-	else if (drawformat == 2) \
-		*dest = layer_add_blend(*dest, clut[INPUT_VAL]); \
-	else if (drawformat == 3) \
-		*dest = layer_alpha_blend(*dest, clut[INPUT_VAL], alpha); \
-} while (0)
+// Draw count pixels of a tilemap line: fetch() returns the next source pixel as
+// (0x10000 when its category is drawn) | pen, or -1 when it is outside the
+// tilemap (nothing drawn, the mosaic does not advance). With mosaic, a fetched
+// pixel is repeated over the next mosaic pixels. Format: 1 opaque, 2 additive,
+// 3 alpha blended.
+template <int Format, typename Fetch>
+static inline void roz_draw_span(u32 *dest, int count, u8 mosaic, const pen_t *clut, u8 alpha, Fetch &&fetch)
+{
+	int mosaic_counter = 0;
+	s32 current = 0;
+	for (int i = 0; i < count; i++, dest++)
+	{
+		const s32 fetched = fetch();
+		if (fetched < 0)
+			continue;
+		if (mosaic_counter == 0)
+		{
+			current = fetched;
+			mosaic_counter = mosaic;
+		}
+		else
+		{
+			mosaic_counter--;
+		}
+
+		if (current & 0x10000)
+		{
+			const u32 pen = clut[current & 0xffff];
+			if constexpr (Format == 1)
+				*dest = pen | 0xff000000;
+			else if constexpr (Format == 2)
+				*dest = layer_add_blend(*dest, pen);
+			else
+				*dest = layer_alpha_blend(*dest, pen, alpha);
+		}
+	}
+}
 
 void hng64_state::tilemap_draw_roz_core_line(
 		screen_device &screen, bitmap_rgb32 &destbitmap, const rectangle &cliprect, tilemap_t *tmap,
@@ -382,186 +419,96 @@ void hng64_state::tilemap_draw_roz_core_line(
 		clut = &m_palette->pen(0);
 	}
 
-	bitmap_ind8 &priority_bitmap = m_tilemap_priority ? *m_tilemap_priority : screen.priority();
 	const bitmap_ind16 &srcbitmap = tmap->pixmap();
 	const bitmap_ind8 &flagsmap = tmap->flagsmap();
-	const int xmask = srcbitmap.width()-1;
-	const int ymask = srcbitmap.height()-1;
-	const int widthshifted = srcbitmap.width() << 16;
-	const int heightshifted = srcbitmap.height() << 16;
-	u32 priority = 0;
-	u8 mask = 0x1f;
-	u8 value = 0x10;
+	const u32 xmask = srcbitmap.width() - 1;
+	const u32 ymask = srcbitmap.height() - 1;
+	const u32 widthshifted = srcbitmap.width() << 16;
+	const u32 heightshifted = srcbitmap.height() << 16;
 
 	/* pre-advance based on the cliprect */
 	startx += cliprect.left() * incxx + source_line_to_use * incyx;
 	starty += cliprect.left() * incxy + source_line_to_use * incyy;
 
-	/* extract start/end points */
-	int sx = cliprect.left();
-	int sy = cliprect.top();
-	int ex = cliprect.right();
+	u32 *const dest = &destbitmap.pix(cliprect.top(), cliprect.left());
+	const int count = cliprect.width();
+	if (count <= 0)
+		return;
 
-	if (incxy == 0 && incyx == 0 && !wraparound)
+	// the pixels of the span are fetched as (category 0x10 ? 0x10000 : 0) | pen,
+	// or -1 outside a tilemap that does not wrap
+	auto const draw = [&] (auto &&fetch)
 	{
-		/* optimized loop for the not rotated case */
-		/* skip without drawing until we are within the bitmap */
-		while (startx >= widthshifted && sx <= ex)
+		switch (drawformat)
 		{
-			startx += incxx;
-			sx++;
+		case 1: roz_draw_span<1>(dest, count, mosaic, clut, alpha, fetch); break;
+		case 2: roz_draw_span<2>(dest, count, mosaic, clut, alpha, fetch); break;
+		case 3: roz_draw_span<3>(dest, count, mosaic, clut, alpha, fetch); break;
 		}
+	};
+	auto const pixel = [] (u8 flags, u16 pen) -> s32 { return (((flags & 0x1f) == 0x10) ? 0x10000 : 0) | pen; };
 
-		/* early exit if we're done already */
-		if (sx > ex)
-			return;
-
-		/* only draw if Y is within range */
-		if (starty < heightshifted)
-		{
-			/* initialize X counters */
-			int x = sx;
-			u32 cx = startx;
-			u32 cy = starty >> 16;
-
-			/* get source and priority pointers */
-			u8 *pri = &priority_bitmap.pix(sy, sx);
-			u16 const *const src = &srcbitmap.pix(cy);
-			u8 const *const maskptr = &flagsmap.pix(cy);
-			u32 *dest = &destbitmap.pix(sy, sx);
-
-			/* loop over columns */
-			int mosaic_counter = 0;
-			u16 masksrc = 0;
-			u16 datasrc = 0;
-
-			while (x <= ex && cx < widthshifted)
-			{
-				u16 srcoffset = cx >> 16;
-
-				if (mosaic_counter == 0)
-				{
-					masksrc = (maskptr[srcoffset] & mask);
-					datasrc = src[srcoffset];
-					mosaic_counter = mosaic;
-				}
-				else
-				{
-					mosaic_counter--;
-				}
-
-				/* plot if we match the mask */
-				if (masksrc == value)
-				{
-					HNG64_ROZ_PLOT_PIXEL(datasrc);
-					*pri = (*pri & (priority >> 8)) | priority;
-				}
-
-				/* advance in X */
-				cx += incxx;
-				x++;
-				dest++;
-				pri++;
-			}
-		}
-	}
-	else if (wraparound)
+	if (wraparound)
 	{
-		/* wraparound case */
-		/* initialize X counters */
-		int x = sx;
 		u32 cx = startx;
 		u32 cy = starty;
-
-		/* get dest and priority pointers */
-		u32 *dest = &destbitmap.pix(sy, sx);
-		u8 *pri = &priority_bitmap.pix(sy, sx);
-
-		/* loop over columns */
-		int mosaic_counter = 0;
-		u16 masksrc = 0;
-		u16 datasrc = 0;
-
-		while (x <= ex)
+		if (incxy == 0)
 		{
-			u16 srcoffset = (cx >> 16) & xmask;
-			u16 srcyoffset = (cy >> 16) & ymask;
-
-			if (mosaic_counter == 0)
+			// one source row
+			const u32 row = (cy >> 16) & ymask;
+			u16 const *const src = &srcbitmap.pix(row);
+			u8 const *const flags = &flagsmap.pix(row);
+			draw([&] () -> s32
 			{
-				masksrc = (flagsmap.pix(srcyoffset, srcoffset) & mask);
-				datasrc = srcbitmap.pix(srcyoffset, srcoffset);
-				mosaic_counter = mosaic;
-			}
-			else
+				const u32 x = (cx >> 16) & xmask;
+				cx += incxx;
+				return pixel(flags[x], src[x]);
+			});
+		}
+		else
+		{
+			draw([&] () -> s32
 			{
-				mosaic_counter--;
-			}
-			/* plot if we match the mask */
-			if (masksrc == value)
-			{
-				HNG64_ROZ_PLOT_PIXEL(datasrc);
-				*pri = (*pri & (priority >> 8)) | priority;
-			}
-
-			/* advance in X */
-			cx += incxx;
-			cy += incxy;
-			x++;
-			dest++;
-			pri++;
+				const u32 x = (cx >> 16) & xmask;
+				const u32 y = (cy >> 16) & ymask;
+				cx += incxx;
+				cy += incxy;
+				return pixel(flagsmap.pix(y, x), srcbitmap.pix(y, x));
+			});
 		}
 	}
-	/* non-wraparound case */
 	else
 	{
-		/* initialize X counters */
-		int x = sx;
 		u32 cx = startx;
 		u32 cy = starty;
-
-		/* get dest and priority pointers */
-		u32 *dest = &destbitmap.pix(sy, sx);
-		u8 *pri = &priority_bitmap.pix(sy, sx);
-
-		int mosaic_counter = 0;
-		u16 masksrc = 0;
-		u16 datasrc = 0;
-
-		/* loop over columns */
-		while (x <= ex)
+		if (incxy == 0)
 		{
-			u16 srcoffset = cx >> 16;
-			u16 srcyoffset = cy >> 16;
-
-			/* plot if we're within the bitmap and we match the mask */
-
-			if (cx < widthshifted && cy < heightshifted)
+			// one source row, nothing when it is outside the tilemap
+			if (cy >= heightshifted)
+				return;
+			u16 const *const src = &srcbitmap.pix(cy >> 16);
+			u8 const *const flags = &flagsmap.pix(cy >> 16);
+			draw([&] () -> s32
 			{
-				if (mosaic_counter == 0)
-				{
-					masksrc = (flagsmap.pix(srcyoffset, srcoffset) & mask);
-					datasrc = srcbitmap.pix(srcyoffset, srcoffset);
-					mosaic_counter = mosaic;
-				}
-				else
-				{
-					mosaic_counter--;
-				}
-
-				if (masksrc == value)
-				{
-					HNG64_ROZ_PLOT_PIXEL(datasrc);
-					*pri = (*pri & (priority >> 8)) | priority;
-				}
-
-			}
-			/* advance in X */
-			cx += incxx;
-			cy += incxy;
-			x++;
-			dest++;
-			pri++;
+				const u32 x = cx;
+				cx += incxx;
+				if (x >= widthshifted)
+					return -1;
+				return pixel(flags[x >> 16], src[x >> 16]);
+			});
+		}
+		else
+		{
+			draw([&] () -> s32
+			{
+				const u32 x = cx;
+				const u32 y = cy;
+				cx += incxx;
+				cy += incxy;
+				if ((x >= widthshifted) || (y >= heightshifted))
+					return -1;
+				return pixel(flagsmap.pix(y >> 16, x >> 16), srcbitmap.pix(y >> 16, x >> 16));
+			});
 		}
 	}
 }
@@ -642,7 +589,8 @@ int hng64_state::get_blend_mode(int tm)
 }
 
 
-void hng64_state::draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int tm, int flags, int line)
+// the tilemap that layer tm shows, nullptr when it is disabled
+tilemap_t *hng64_state::layer_tilemap(int tm)
 {
 	// Useful bits from the global tilemap flags
 	const int global_dimensions = (m_videoregs[0x00] & 0x03000000) >> 24;
@@ -655,39 +603,36 @@ void hng64_state::draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, cons
 	// Determine which tilemap registers and scroll base this tilemap uses
 	const u16 tileregs = get_tileregs(tm);
 
-	// Useful bits from the tilemap registers
-	const u8 mosaic = (tileregs & 0xf000) >> 12;
 	//const u8 bpp = BIT(tileregs, 10); // not used?
 	const u8 big = BIT(tileregs, 9);
 	const u8 enable = BIT(tileregs, 6);
-	const u8 wrap = BIT(tileregs, 8);
 
 	// this bit is used to disable tilemaps, note on fatfurwa a raster interrupt is used to change this mid-screen, swapping between
 	// the background layers and the floor being enabled!
 	if (!enable)
-	{
-		return;
-	}
+		return nullptr;
 
 	// Select the proper tilemap size
-	tilemap_t* tilemap = nullptr;
 	if (global_dimensions == 0)
-	{
-		if (big) tilemap = m_tilemap[tm].m_tilemap_16x16;
-		else tilemap = m_tilemap[tm].m_tilemap_8x8;
-	}
+		return big ? m_tilemap_slots[m_anim_active][tm].m_tilemap_16x16 : m_tilemap_slots[m_anim_active][tm].m_tilemap_8x8;
 	else
-	{
-		if (big) tilemap = m_tilemap[tm].m_tilemap_16x16_alt;
-		else tilemap = m_tilemap[tm].m_tilemap_8x8; // _alt
-	}
+		return big ? m_tilemap_slots[m_anim_active][tm].m_tilemap_16x16_alt : m_tilemap_slots[m_anim_active][tm].m_tilemap_8x8; // _alt
+}
+
+// draw one line of layer tm; the tilemaps must be up to date (update_layer_tilemaps)
+void hng64_state::draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int tm, int flags, int line)
+{
+	tilemap_t *const tilemap = layer_tilemap(tm);
+	if (!tilemap)
+		return;
+
+	// Useful bits from the tilemap registers
+	const u16 tileregs = get_tileregs(tm);
+	const u8 mosaic = (tileregs & 0xf000) >> 12;
+	const u8 wrap = BIT(tileregs, 8);
 
 	rectangle clip = cliprect;
 	clip.sety(line, line);
-
-	auto profile = g_profiler.start(PROFILER_TILEMAP_DRAW_ROZ);
-	/* get the full pixmap for the tilemap */
-	tilemap->pixmap();
 
 	/* then do the roz copy */
 
@@ -724,7 +669,7 @@ void hng64_state::mixsprites_test(screen_device& screen, bitmap_rgb32& bitmap, c
 	const u8 spriteblendtype = BIT(m_tcram[0x4c / 4], 16);
 	pen_t const* const spriteclut = &m_palette->pen(0);
 
-	if (true)
+	if (BIT(m_sprite_line_priorities[y], priority >> 12))
 	{
 		const u16 *spritesrc = &m_sprite_bitmap.pix(y, cliprect.left());
 		u32 *spritedst = &bitmap.pix(y, cliprect.left());
@@ -833,6 +778,142 @@ void hng64_state::blit_3d(bitmap_rgb32 &bitmap, const rectangle &cliprect, int s
 }
 
 
+void hng64_state::free_layer_queue()
+{
+	if (m_layer_queue)
+	{
+		osd_work_queue_free(m_layer_queue);
+		m_layer_queue = nullptr;
+	}
+}
+
+// show the tilemaps of the current tile animation state (from the slot that has
+// it, or else from the slot used the longest time ago, switched to it: only its
+// tiles whose number changes are drawn again)
+void hng64_state::update_tile_animation()
+{
+	// this bit either disables the feature entirely, or maybe disables the latching of these animation registers (leaving them in last used state)
+	anim_state state;
+	if (BIT(m_videoregs[0x01], 16))
+	{
+		state.mask = m_videoregs[0x0b];
+		state.bits = m_videoregs[0x0c];
+	}
+	state.valid = true;
+
+	if (m_anim_slot[m_anim_active] == state)
+		return;
+	m_anim_uses++;
+	int victim = 0;
+	for (int i = 0; i < ANIM_SLOTS; i++)
+	{
+		if (m_anim_slot[i] == state)
+		{
+			m_anim_slot[i].used = m_anim_uses;
+			m_anim_active = i;
+			return;
+		}
+		if (m_anim_slot[i].used < m_anim_slot[victim].used)
+			victim = i;
+	}
+
+	const anim_state old = m_anim_slot[victim];
+	for (int tm = 0; tm < 4; tm++)
+	{
+		hng64_tilemap &maps = m_tilemap_slots[victim][tm];
+		if (!old.valid)
+		{
+			maps.m_tilemap_8x8->mark_all_dirty();
+			maps.m_tilemap_16x16->mark_all_dirty();
+			maps.m_tilemap_16x16_alt->mark_all_dirty();
+			continue;
+		}
+		const u32 *const vram = &m_videoram[tm << 14];
+		for (int tile_index = 0; tile_index < 128 * 128; tile_index++)
+		{
+			const u32 tileno = vram[tile_index];
+			if (BIT(tileno, 21) && (((tileno & old.mask) | old.bits) != ((tileno & state.mask) | state.bits)))
+			{
+				maps.m_tilemap_8x8->mark_tile_dirty(tile_index);
+				maps.m_tilemap_16x16->mark_tile_dirty(tile_index);
+				maps.m_tilemap_16x16_alt->mark_tile_dirty(tile_index);
+			}
+		}
+	}
+	m_anim_slot[victim] = state;
+	m_anim_slot[victim].used = m_anim_uses;
+	m_anim_active = victim;
+}
+
+// draw the pixmaps of the tilemaps the layers show, so that the lines can then
+// be drawn on several threads (that only read them)
+void hng64_state::update_layer_tilemaps()
+{
+	auto profile = g_profiler.start(PROFILER_TILEMAP_DRAW_ROZ);
+	for (int tm = 0; tm < 4; tm++)
+		if (tilemap_t *const tilemap = layer_tilemap(tm))
+			tilemap->pixmap();
+}
+
+// the tilemaps and sprites under the 3D (priorities 0x1f-0x10) or over it
+// (0x0f-0x00) on lines top to bottom of cliprect
+void hng64_state::draw_layer_lines(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int top, int bottom, bool over_3d)
+{
+	const int highest = over_3d ? 0x0f : 0x1f;
+	const int lowest = over_3d ? 0x00 : 0x10;
+	for (int y = top; y <= bottom; y++)
+	{
+		for (int i = highest; i >= lowest; i--)
+		{
+			for (int j = 0; j < 4; j++)
+			{
+				const u16 pri = get_tileregs(j) & 0x1f;
+
+				if (pri == i)
+					draw_tilemap(screen, bitmap, cliprect, j, 0, y);
+			}
+
+			if ((i & 3) == 0)
+				mixsprites_test(screen, bitmap, cliprect, (i/4)<<12, y);
+		}
+	}
+}
+
+// the same split in bands of lines drawn on the work queue's threads (each line
+// only depends on the tilemaps and the sprite buffer, and only changes itself)
+void hng64_state::draw_layers(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, bool over_3d)
+{
+	constexpr int MIN_BAND_LINES = 16;
+	const int threads = m_layer_queue ? osd_work_queue_thread_count(m_layer_queue) : 0;
+	const int bands = std::min({ threads + 1, int(std::size(m_layer_bands)), cliprect.height() / MIN_BAND_LINES });
+	if (bands < 2)
+	{
+		draw_layer_lines(screen, bitmap, cliprect, cliprect.top(), cliprect.bottom(), over_3d);
+		return;
+	}
+
+	for (int i = 0; i < bands; i++)
+	{
+		layer_band &band = m_layer_bands[i];
+		band.state = this;
+		band.screen = &screen;
+		band.bitmap = &bitmap;
+		band.cliprect = &cliprect;
+		band.top = cliprect.top() + (cliprect.height() * i) / bands;
+		band.bottom = cliprect.top() + (cliprect.height() * (i + 1)) / bands - 1;
+		band.over_3d = over_3d;
+	}
+	osd_work_item_queue_multiple(m_layer_queue,
+			[] (void *param, int threadid) -> void *
+			{
+				layer_band &band = *reinterpret_cast<layer_band *>(param);
+				band.state->draw_layer_lines(*band.screen, *band.bitmap, *band.cliprect, band.top, band.bottom, band.over_3d);
+				return nullptr;
+			},
+			bands, m_layer_bands, sizeof(m_layer_bands[0]), WORK_ITEM_FLAG_AUTO_RELEASE);
+	osd_work_queue_wait(m_layer_queue, osd_ticks_per_second() * 100);
+}
+
 u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
 #if 0
@@ -856,8 +937,6 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
 	else
 		bitmap.fill(m_palette->black_pen(), cliprect);
 
-	screen.priority().fill(0x00, cliprect);
-
 	// with -hires3d, frames left without 3D are shown magnified
 	auto const native_only = [&] ()
 	{
@@ -876,47 +955,26 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
 	// Draw sprites to buffer for later mixing
 	draw_sprites_buffer(screen, cliprect);
 
+	// the sprite priorities on each line, so that mixing them skips the others
+	if (m_sprite_line_priorities.size() < m_sprite_bitmap.height())
+		m_sprite_line_priorities.resize(m_sprite_bitmap.height());
+	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+	{
+		u16 const *const row = &m_sprite_bitmap.pix(y);
+		u8 priorities = 0;
+		for (int x = cliprect.left(); x <= cliprect.right(); x++)
+			if (row[x] & 0x0fff)
+				priorities |= 1 << ((row[x] >> 12) & 7);
+		m_sprite_line_priorities[y] = priorities;
+	}
+
 	// set during transitions, could be 'disable all palette output'?
 	if (BIT(m_tcram[0x24 / 4], 17))
 		return native_only();
 
 
-	// If the auto-animation mask or bits have changed search for tiles using them and mark as dirty
-	u32 animmask;
-
-	// this bit either disables the feature entirely, or maybe disables the latching of these animation registers (leaving them in last used state)
-	if (BIT(m_videoregs[0x01], 16))
-		animmask = m_videoregs[0x0b];
-	else
-		animmask = 0xffffffff;
-
-	const u32 animbits = m_videoregs[0x0c];
-	if ((m_old_animmask != animmask) || (m_old_animbits != animbits))
-	{
-		int tile_index;
-		for (tile_index = 0; tile_index < 128 * 128; tile_index++)
-		{
-			if (m_videoram[tile_index + (0x00000 / 4)] & 0x200000)
-			{
-				mark_tile_dirty(0, tile_index);
-			}
-			if (m_videoram[tile_index + (0x10000 / 4)] & 0x200000)
-			{
-				mark_tile_dirty(1, tile_index);
-			}
-			if (m_videoram[tile_index + (0x20000 / 4)] & 0x200000)
-			{
-				mark_tile_dirty(2, tile_index);
-			}
-			if (m_videoram[tile_index + (0x30000 / 4)] & 0x200000)
-			{
-				mark_tile_dirty(3, tile_index);
-			}
-		}
-
-		m_old_animmask = animmask;
-		m_old_animbits = animbits;
-	}
+	// the tilemaps in the current tile animation state
+	update_tile_animation();
 
 	// If any magic bits have been touched, mark every tilemap dirty
 	u16 tileflags[4];
@@ -938,23 +996,10 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
 	// while the 3D is currently positioned badly due to unhandled 3D packet registers, it should still go behind the shutters, not in front
 	// it could also be a unique mixing case
 
+	update_layer_tilemaps();
+
 	// tilemaps with 'priority' 0x10 - 0x1f are always behind the 3d?
-	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
-	{
-		for (int i = 0x1f; i >= 0x10; i--)
-		{
-			for (int j = 0; j < 4; j++)
-			{
-				const u16 pri = get_tileregs(j) & 0x1f;
-
-				if (pri == i)
-					draw_tilemap(screen, bitmap, cliprect, j, 0, y);
-			}
-
-			if ((i & 3) == 0)
-				mixsprites_test(screen, bitmap, cliprect, (i/4)<<12, y);
-		}
-	}
+	draw_layers(screen, bitmap, cliprect, false);
 
 	/*
 	   Each framebuffer has enough RAM for 24 bits of data for a 512x256
@@ -984,14 +1029,11 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
 		// sets its own columns)
 		if (bg_pad && !BIT(m_videoregs[0x00], 0))
 		{
-			if ((m_wide_priority.width() != bitmap.width()) || (m_wide_priority.height() != bitmap.height()))
-				m_wide_priority.allocate(bitmap.width(), bitmap.height(), bg_pad, 0);
 			rectangle const &visarea = screen.visible_area();
 			rectangle const sides[2] = {
 					rectangle(visarea.left() - bg_pad, visarea.left() - 1, cliprect.top(), cliprect.bottom()),
 					rectangle(visarea.right() + 1, visarea.right() + bg_pad, cliprect.top(), cliprect.bottom()) };
 			u32 const background = (m_fbcontrol[0] & 0x01) ? u32(m_palette->pen(0)) : u32(m_palette->black_pen());
-			m_tilemap_priority = &m_wide_priority;
 			for (rectangle const &side : sides)
 			{
 				for (int y = side.top(); y <= side.bottom(); y++)
@@ -1003,7 +1045,6 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
 								draw_tilemap(screen, m_hires_bottom, side, j, 0, y);
 				}
 			}
-			m_tilemap_priority = nullptr;
 
 			// the layers under the 3D stay in place only where they really go
 			// on past the edges: a menu made for the 4:3 screen is stretched
@@ -1047,22 +1088,7 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
 	}
 
 	// tilemaps with 'priority' 0x00 - 0x0f are always above the 3d? - could bit 0x10 really be a 'relative to 3d' bit, rather than a 'relative to other tilemaps' bit?
-	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
-	{
-		for (int i = 0x0f; i >= 0x00; i--)
-		{
-			for (int j = 0; j < 4; j++)
-			{
-				const u16 pri = get_tileregs(j) & 0x1f;
-
-				if (pri == i)
-					draw_tilemap(screen, bitmap, cliprect, j, 0, y);
-			}
-
-			if ((i & 3) == 0)
-				mixsprites_test(screen, bitmap, cliprect, (i/4)<<12, y);
-		}
-	}
+	draw_layers(screen, bitmap, cliprect, true);
 
 	if (vk)
 	{
@@ -1637,37 +1663,47 @@ u32 hng64_state::tcram_r(offs_t offset)
 }
 
 
+template <int Slot>
+void hng64_state::create_tilemaps()
+{
+	auto const create = [this] (auto get_info, int size, int cols, int rows) -> tilemap_t *
+	{
+		tilemap_t *const tilemap = &machine().tilemap().create(*m_gfxdecode, get_info, TILEMAP_SCAN_ROWS, size, size, cols, rows);
+		tilemap->set_transparent_pen(0);
+		return tilemap;
+	};
+	hng64_tilemap (&maps)[4] = m_tilemap_slots[Slot];
+	// 128x128x4 = 0x10000 each
+	maps[0].m_tilemap_8x8       = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<0, 0, Slot>))),  8, 128, 128);
+	maps[0].m_tilemap_16x16     = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<0, 1, Slot>))), 16, 128, 128);
+	maps[0].m_tilemap_16x16_alt = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<0, 1, Slot>))), 16, 256,  64);
+	maps[1].m_tilemap_8x8       = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<1, 0, Slot>))),  8, 128, 128);
+	maps[1].m_tilemap_16x16     = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<1, 1, Slot>))), 16, 128, 128);
+	maps[1].m_tilemap_16x16_alt = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<1, 1, Slot>))), 16, 256,  64);
+	maps[2].m_tilemap_8x8       = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<2, 0, Slot>))),  8, 128, 128);
+	maps[2].m_tilemap_16x16     = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<2, 1, Slot>))), 16, 128, 128);
+	maps[2].m_tilemap_16x16_alt = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<2, 1, Slot>))), 16, 256,  64);
+	maps[3].m_tilemap_8x8       = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<3, 0, Slot>))),  8, 128, 128);
+	maps[3].m_tilemap_16x16     = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<3, 1, Slot>))), 16, 128, 128);
+	maps[3].m_tilemap_16x16_alt = create(tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<3, 1, Slot>))), 16, 256,  64);
+}
+
 void hng64_state::video_start()
 {
-	m_old_animmask = -1;
-	m_old_animbits = -1;
+	// the 2D layers are drawn on several threads (they do not depend on the CPUs)
+	m_layer_queue = osd_work_queue_alloc(WORK_QUEUE_FLAG_MULTI | WORK_QUEUE_FLAG_HIGH_FREQ | WORK_QUEUE_FLAG_COARSE);
+	machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate(&hng64_state::free_layer_queue, this));
+
 	m_old_tileflags[0] = -1;
 	m_old_tileflags[1] = -1;
 	m_old_tileflags[2] = -1;
 	m_old_tileflags[3] = -1;
 
-	m_tilemap[0].m_tilemap_8x8       = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<0, 0>))), TILEMAP_SCAN_ROWS,  8,  8, 128, 128); // 128x128x4 = 0x10000
-	m_tilemap[0].m_tilemap_16x16     = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<0, 1>))), TILEMAP_SCAN_ROWS, 16, 16, 128, 128); // 128x128x4 = 0x10000
-	m_tilemap[0].m_tilemap_16x16_alt = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<0, 1>))), TILEMAP_SCAN_ROWS, 16, 16, 256,  64); // 128x128x4 = 0x10000
-
-	m_tilemap[1].m_tilemap_8x8       = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<1, 0>))), TILEMAP_SCAN_ROWS,  8,  8, 128, 128); // 128x128x4 = 0x10000
-	m_tilemap[1].m_tilemap_16x16     = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<1, 1>))), TILEMAP_SCAN_ROWS, 16, 16, 128, 128); // 128x128x4 = 0x10000
-	m_tilemap[1].m_tilemap_16x16_alt = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<1, 1>))), TILEMAP_SCAN_ROWS, 16, 16, 256,  64); // 128x128x4 = 0x10000
-
-	m_tilemap[2].m_tilemap_8x8       = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<2, 0>))), TILEMAP_SCAN_ROWS,  8,  8, 128, 128); // 128x128x4 = 0x10000
-	m_tilemap[2].m_tilemap_16x16     = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<2, 1>))), TILEMAP_SCAN_ROWS, 16, 16, 128, 128); // 128x128x4 = 0x10000
-	m_tilemap[2].m_tilemap_16x16_alt = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<2, 1>))), TILEMAP_SCAN_ROWS, 16, 16, 256,  64); // 128x128x4 = 0x10000
-
-	m_tilemap[3].m_tilemap_8x8       = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<3, 0>))), TILEMAP_SCAN_ROWS,  8,  8, 128, 128); // 128x128x4 = 0x10000
-	m_tilemap[3].m_tilemap_16x16     = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<3, 1>))), TILEMAP_SCAN_ROWS, 16, 16, 128, 128); // 128x128x4 = 0x10000
-	m_tilemap[3].m_tilemap_16x16_alt = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, NAME((&hng64_state::get_tile_info<3, 1>))), TILEMAP_SCAN_ROWS, 16, 16, 256,  64); // 128x128x4 = 0x10000
-
-	for (auto &elem : m_tilemap)
-	{
-		elem.m_tilemap_8x8->set_transparent_pen(0);
-		elem.m_tilemap_16x16->set_transparent_pen(0);
-		elem.m_tilemap_16x16_alt->set_transparent_pen(0);
-	}
+	create_tilemaps<0>();
+	create_tilemaps<1>();
+	create_tilemaps<2>();
+	create_tilemaps<3>();
+	m_anim_active = 0;
 
 	// Rasterizer creation (after the high-resolution output: -widescreen)
 	m_hires = std::make_unique<hires3d_output>(*m_screen);
