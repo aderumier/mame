@@ -866,7 +866,10 @@ protected:
 		u8 output_bits = 0;
 		u16 output = 0;
 	} m_rifle_adc;
+	bool m_rifle_dtr_clock = false;
 	void rifle_adc_w(u8 data);
+	void rifle_adc_clock(u8 sclk);
+	void rifle_dtr_w(int state);
 	u8 rifle_adc_r();
 	void rifle_adc_decode();
 	u16 rifle_adc_channel(int channel);
@@ -936,12 +939,13 @@ void viper_subscreen_state::video_start()
 // TODO: we need to read the secondary TV out for nothing atm, otherwise sscopefh (at least) will hang (???)
 uint32_t viper_subscreen_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	// the frames in between show the TV out (the scope's own screen):
-	// drawing them as the main screen, even unseen, would replace the -hires3d
-	// frame, which the display then shows every other frame; Silent Scope
-	// keeps the picture for the lens over the main screen
+	// the frames in between show the TV out (the scope's own screen), with
+	// the overlay at another stride: drawing them as the main screen, even
+	// unseen, would replace the -hires3d frame, which the display then shows
+	// every other frame; Silent Scope keeps the picture for the lens over the
+	// main screen
 	bool const shown = scope_shown();
-	if (!(screen.frame_number() & 1))
+	if (!m_voodoo->overlay_is_desktop())
 	{
 		if (shown && (cliprect.max_y == screen.visible_area().max_y))
 			m_scope_valid = m_voodoo->overlay_frame(m_scope_frame);
@@ -2960,9 +2964,11 @@ void viper_state::machine_start()
 	m_unk_serial_bit_w = 0;
 	std::fill(std::begin(m_unk_serial_regs), std::end(m_unk_serial_regs), 0);
 
-	// Silent Scope: the rifle ADC replaces the motor port and the status byte
+	// Silent Scope: the rifle ADC replaces the motor port and the status byte;
+	// EX and Sogeki clock it with the second UART's DTR
 	if (m_rifle_x.found() && m_rifle_y.found())
 	{
+		m_rifle_dtr_clock = strcmp(system().name, "sscopefh") != 0;
 		address_space &space = m_maincpu->space(AS_PROGRAM);
 		space.install_write_handler(0xffe20000, 0xffe20007, emu::rw_delegate(*this, FUNC(viper_state::rifle_adc_w)), 0xff00000000000000U);
 		space.install_read_handler(0xffe28000, 0xffe28007, emu::rw_delegate(*this, FUNC(viper_state::rifle_adc_r)), 0xff00000000000000U);
@@ -2982,9 +2988,12 @@ void viper_state::machine_start()
 /*
     Silent Scope rifle ADC (ADC12138), bit-banged by the game:
 
-    0xffe20000 (write)  bit 6  chip selected (high)
+    0xffe20000 (write)  bit 6  chip selected (high)          Fortune Hunter
                         bit 5  data in, inverted
                         bit 4  serial clock, inverted
+                    or  bit 5  data in, inverted             EX, Sogeki
+                        bit 4  chip selected (high)
+    UART 2 DTR                 serial clock                  EX, Sogeki
     0xffe28000 (read)   bit 2  data out
                         bit 0  ready
 
@@ -3025,7 +3034,7 @@ void viper_state::rifle_adc_w(u8 data)
 	adc.di = BIT(~data, 5);
 
 	// chip select: a transaction starts, or ends with its instruction
-	u8 const selected = BIT(data, 6);
+	u8 const selected = BIT(data, m_rifle_dtr_clock ? 4 : 6);
 	if (selected != adc.selected)
 	{
 		adc.selected = selected;
@@ -3040,8 +3049,22 @@ void viper_state::rifle_adc_w(u8 data)
 			rifle_adc_decode();
 	}
 
+	if (!m_rifle_dtr_clock)
+		rifle_adc_clock(BIT(~data, 4));
+}
+
+void viper_state::rifle_dtr_w(int state)
+{
+	// the line is low while MCR bit 0 is set: the clock is high
+	if (m_rifle_dtr_clock)
+		rifle_adc_clock(state ? 0 : 1);
+}
+
+void viper_state::rifle_adc_clock(u8 sclk)
+{
+	auto &adc = m_rifle_adc;
+
 	// instruction bits in on the rising edges, result bits out on the falling ones
-	u8 const sclk = BIT(~data, 4);
 	if (sclk != adc.sclk)
 	{
 		adc.sclk = sclk;
@@ -3110,7 +3133,9 @@ void viper_state::viper(machine_config &config)
 	PC16552D(config, "duart_com");
 	// TODO: unverified clocks and channel types, likely connects to sensor motion based games
 	NS16550(config, "duart_com:chan0", XTAL(19'660'800));
-	NS16550(config, "duart_com:chan1", XTAL(19'660'800)).out_int_callback().set(FUNC(viper_state::uart_int));
+	ns16550_device &chan1(NS16550(config, "duart_com:chan1", XTAL(19'660'800)));
+	chan1.out_int_callback().set(FUNC(viper_state::uart_int));
+	chan1.out_dtr_callback().set(FUNC(viper_state::rifle_dtr_w));    // Silent Scope EX rifle ADC clock
 
 	K056230_VIPER(config, m_lanc, 0U);
 	m_lanc->irq_cb().set(FUNC(viper_state::lanc_int));

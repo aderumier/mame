@@ -74,6 +74,14 @@ public:
 	// output (Silent Scope's scope) are not the 3D layout; false if none
 	bool overlay_frame(bitmap_rgb32 &dest);
 
+	// the overlay shows the desktop layout (false: another buffer, at
+	// another stride, such as the frames for a second output)
+	bool overlay_is_desktop() const
+	{
+		u32 const strides = m_io_regs.read(voodoo::banshee_io_regs::vidDesktopOverlayStride);
+		return BIT(strides, 16, 15) == BIT(strides, 0, 15);
+	}
+
 protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
