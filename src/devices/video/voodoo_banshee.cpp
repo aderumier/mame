@@ -1560,7 +1560,7 @@ void voodoo_banshee_device::recompute_video()
 	const double video_clock = misc_vga_output & 8
 		? (XTAL(14'318'181) * (n + 2) / ((m + 2) << k)).dvalue()
 		: (misc_vga_output & 4 ? XTAL(28'636'363) : XTAL(25'174'800)).dvalue();
-	const double frame_period = vtotal * htotal / video_clock;
+	const double frame_period = (m_forced_refresh > 0.0) ? (1.0 / m_forced_refresh) : (vtotal * htotal / video_clock);
 
 	// compute scaled screen size, using the overlay fraction if specified
 	u32 dudx = m_io_regs.read(banshee_io_regs::vidOverlayDudx);
