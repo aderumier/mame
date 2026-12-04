@@ -2973,6 +2973,12 @@ void viper_state::machine_start()
 		// at 60 Hz, as in the other emulators of the cabinet (the timing the
 		// game programs gives 57.6-58.1 Hz)
 		m_voodoo->set_forced_refresh(60.0);
+
+		// Silent Scope EX's briefing waits for the Voodoo more than a frame
+		// allows at the cost MAME gives its pixels (one clock each, 132 MHz;
+		// the PLL sets 125 MHz) and drops to 15 frames per second, while
+		// Fortune Hunter shows the same scene at 30: the chip runs faster
+		m_voodoo->set_unscaled_clock(200'000'000);
 		address_space &space = m_maincpu->space(AS_PROGRAM);
 		space.install_write_handler(0xffe20000, 0xffe20007, emu::rw_delegate(*this, FUNC(viper_state::rifle_adc_w)), 0xff00000000000000U);
 		space.install_read_handler(0xffe28000, 0xffe28007, emu::rw_delegate(*this, FUNC(viper_state::rifle_adc_r)), 0xff00000000000000U);
