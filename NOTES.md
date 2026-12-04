@@ -94,6 +94,14 @@ Target hardware, in order:
    glslc --target-env=vulkan1.0 -O -mfmt=num -I . -o X.spv.inc X
    ```
 
+   `tri.frag` is compiled a second time, as `tri_wf.frag.spv.inc`, with a
+   waterfall loop over the triangles of a wave (record loads made scalar),
+   used when the GPU has subgroup ballot in fragment shaders:
+
+   ```
+   glslc --target-env=vulkan1.1 -O -mfmt=num -I . -DWATERFALL -o tri_wf.frag.spv.inc tri.frag
+   ```
+
 7. **Image shared with bgfx** (`-bgfx_hires3d_share`, on by default): the
    finished image stays on the GPU.
    - `src/osd/modules/render/bgfx/sharedtexture.{h,cpp}` creates Direct3D 11

@@ -143,6 +143,10 @@ public:
 	bool init_device(std::string &error, VkPhysicalDeviceFeatures const *wanted = nullptr);
 	VkPhysicalDeviceFeatures const &enabled_features() const { return m_enabled; }
 
+	// Vulkan 1.1 device whose fragment shaders have the subgroup ballot
+	// operations (SPIR-V 1.3 shaders using them can be given to it)
+	bool fragment_ballot() const { return m_fragment_ballot; }
+
 	// the device can share memory with the OSD renderer (Vulkan 1.1, and
 	// VK_KHR_external_memory_win32 to import Windows memory handles, or
 	// VK_KHR_external_memory_fd to export file descriptors), and the LUID
@@ -197,6 +201,7 @@ private:
 	bool load_device_functions();
 
 	VkPhysicalDeviceFeatures m_enabled{};
+	bool m_fragment_ballot = false;
 	bool m_external_memory = false;
 	u8 m_luid[8]{};
 	u8 m_uuid[16]{};

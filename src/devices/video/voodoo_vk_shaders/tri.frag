@@ -7,6 +7,9 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
+#ifdef WATERFALL
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
 
 #include "layout.h"
 
@@ -40,9 +43,12 @@ const int log2_table[128] = int[128](
 //  record and memory access
 //-------------------------------------------------
 
-uint R(uint off) { return rec[base + off]; }
-int RI(uint off) { return int(rec[base + off]); }
-int64_t R64(uint off) { return int64_t(packUint2x32(uvec2(rec[base + off], rec[base + off + 1u]))); }
+// the record of the triangle being shaded; with WATERFALL (tri_wf), the
+// same for the invocations main() shades together, so its loads are scalar
+uint wbase;
+uint R(uint off) { return rec[wbase + off]; }
+int RI(uint off) { return int(rec[wbase + off]); }
+int64_t R64(uint off) { return int64_t(packUint2x32(uvec2(rec[wbase + off], rec[wbase + off + 1u]))); }
 bool B(uint value, int bit) { return ((value >> uint(bit)) & 1u) != 0u; }
 
 // texture iteration values: S, T, W start, X gradients, Y gradients
@@ -545,7 +551,7 @@ void apply_fogging(inout ivec4 color, uint fbzmode, uint fogmode, uint fbzcp, in
 //  main
 //-------------------------------------------------
 
-void main()
+void shade()
 {
 	uint fbzcp = R(VKR_FBZCP);
 	uint fbzmode = R(VKR_FBZMODE);
@@ -631,4 +637,26 @@ void main()
 
 	out_color = vec4(color) * (1.0 / 255.0);
 	out_prefog = vec4(prefog) * (1.0 / 255.0);
+}
+
+void main()
+{
+#ifdef WATERFALL
+	// a wave can hold the pixels of several triangles: shade one triangle at
+	// a time, its record index uniform (half the vector loads, fewer
+	// registers, more waves in flight)
+	for (;;)
+	{
+		uint first = subgroupBroadcastFirst(base);
+		if (first == base)
+		{
+			wbase = first;
+			shade();
+			return;
+		}
+	}
+#else
+	wbase = base;
+	shade();
+#endif
 }
