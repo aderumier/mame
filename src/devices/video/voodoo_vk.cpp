@@ -42,6 +42,11 @@ u32 const s_tri_vert[] = {
 u32 const s_tri_frag[] = {
 #include "voodoo_vk_shaders/tri.frag.spv.inc"
 };
+// the same with a waterfall loop over the triangles of a wave (WATERFALL,
+// SPIR-V 1.3): for the GPUs with subgroup ballot in fragment shaders
+u32 const s_tri_wf_frag[] = {
+#include "voodoo_vk_shaders/tri_wf.frag.spv.inc"
+};
 u32 const s_lfb_vert[] = {
 #include "voodoo_vk_shaders/lfb.vert.spv.inc"
 };
@@ -554,7 +559,7 @@ bool voodoo_vk::impl::init(std::string &error)
 	}
 
 	tri_vert = create_module(s_tri_vert, sizeof(s_tri_vert));
-	tri_frag = create_module(s_tri_frag, sizeof(s_tri_frag));
+	tri_frag = fragment_ballot() ? create_module(s_tri_wf_frag, sizeof(s_tri_wf_frag)) : create_module(s_tri_frag, sizeof(s_tri_frag));
 	lfb_vert = create_module(s_lfb_vert, sizeof(s_lfb_vert));
 	lfb_frag = create_module(s_lfb_frag, sizeof(s_lfb_frag));
 	load_vert = create_module(s_load_vert, sizeof(s_load_vert));

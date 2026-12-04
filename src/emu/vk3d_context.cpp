@@ -143,10 +143,13 @@ bool vk3d_context::init_device(std::string &error, VkPhysicalDeviceFeatures cons
 		bool luid_valid = false;
 		if (vkGetPhysicalDeviceProperties2)
 		{
+			VkPhysicalDeviceSubgroupProperties subgroup{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
 			VkPhysicalDeviceIDProperties id{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+			id.pNext = &subgroup;
 			VkPhysicalDeviceProperties2 properties2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
 			properties2.pNext = &id;
 			vkGetPhysicalDeviceProperties2(physical, &properties2);
+			m_fragment_ballot = (subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
 			luid_valid = id.deviceLUIDValid;
 			std::memcpy(m_luid, id.deviceLUID, sizeof(m_luid));
 			std::memcpy(m_uuid, id.deviceUUID, sizeof(m_uuid));
