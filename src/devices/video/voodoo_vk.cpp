@@ -236,11 +236,12 @@ struct voodoo_vk::impl : vk3d_context
 		VkFence fence = VK_NULL_HANDLE;
 		bool busy = false;
 		buffer host[DATA_COUNT];
+		buffer texels;          // texture memory pages the batch uploads
 	};
 	slot slots[SLOTS];
 	int next_slot = 0;
 	buffer data[DATA_COUNT];
-	stream tmu[2];              // host mirror shared by the batches
+	stream tmu[2];              // texture memory on the GPU (host unused: the batches stage their uploads)
 	bool descriptors_dirty = true;
 
 	// texture memory
@@ -321,6 +322,7 @@ voodoo_vk::impl::~impl()
 		{
 			for (buffer &buf : target.host)
 				destroy_buffer(buf);
+			destroy_buffer(target.texels);
 			if (target.fence)
 				vkDestroyFence(device, target.fence, nullptr);
 		}
@@ -844,15 +846,15 @@ void voodoo_vk::impl::destroy_targets()
 
 bool voodoo_vk::impl::ensure_stream(stream &s, VkDeviceSize bytes)
 {
-	if (s.host.size >= bytes)
+	// the batches stage what they upload (slot::texels): no host copy here
+	if (s.device.size >= bytes)
 		return true;
 	vkDeviceWaitIdle(device);
 	destroy_buffer(s.host);
 	destroy_buffer(s.device);
 	VkDeviceSize const size = std::max<VkDeviceSize>(bytes * 3 / 2, 64 * 1024);
 	descriptors_dirty = true;
-	return create_buffer(s.host, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) &&
-			create_device_buffer(s.device, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+	return create_device_buffer(s.device, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 }
 
 
@@ -1089,13 +1091,13 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 	size_t const lookup_start = static_uploaded ? VKL_STATIC_SIZE : 0;
 	for (int i = 0; i < 2; i++)
 	{
-		VkBuffer const old_tmu = tmu[i].host.handle;
+		VkBuffer const old_tmu = tmu[i].device.handle;
 		if (tmu_size[i] && !ensure_stream(tmu[i], tmu_size[i]))
 		{
 			failed = true;
 			return false;
 		}
-		if (tmu[i].host.handle != old_tmu)
+		if (tmu[i].device.handle != old_tmu)
 		{
 			std::fill(tmu_dirty[i].begin(), tmu_dirty[i].end(), 1);
 			tmu_any_dirty[i] = true;
@@ -1108,36 +1110,48 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 	for (buffer &buf : sl.host)
 		flush_buffer(buf, 0, buf.size);
 
-	// texture memory pages that changed; the batches in flight may still
-	// copy from the host mirror
+	// texture memory pages that changed, staged in the slot's own buffer:
+	// the batches in flight keep theirs, so there is no waiting for them (the
+	// barrier at the start of the batch orders the copies after their reads)
 	std::vector<VkBufferCopy> tmu_regions[2];
 	if (tmu_any_dirty[0] || tmu_any_dirty[1])
 	{
-		osd_ticks_t const w0 = wait_ticks;
-		wait_all();
-		tmu_wait_ticks += wait_ticks - w0;
-	}
-	for (int i = 0; i < 2; i++)
-	{
-		if (!tmu_any_dirty[i])
-			continue;
-		u8 *const host = reinterpret_cast<u8 *>(tmu[i].host.mapped);
-		for (u32 page = 0; page < tmu_dirty[i].size(); page++)
+		VkDeviceSize staged = 0;
+		for (int i = 0; i < 2; i++)
+			if (tmu_any_dirty[i])
+				for (u32 page = 0; page < tmu_dirty[i].size(); page++)
+					if (tmu_dirty[i][page])
+						staged += VkDeviceSize(1) << PAGE_SHIFT;
+		if (!ensure_host(sl.texels, staged))
 		{
-			if (!tmu_dirty[i][page])
-				continue;
-			VkDeviceSize const offset = VkDeviceSize(page) << PAGE_SHIFT;
-			VkDeviceSize const size = std::min<VkDeviceSize>(VkDeviceSize(1) << PAGE_SHIFT, tmu_size[i] - offset);
-			std::memcpy(host + offset, tmu_ram[i] + offset, size);
-			texture_bytes += size;
-			if (!tmu_regions[i].empty() && (tmu_regions[i].back().srcOffset + tmu_regions[i].back().size == offset))
-				tmu_regions[i].back().size += size;
-			else
-				tmu_regions[i].push_back({ offset, offset, size });
-			tmu_dirty[i][page] = 0;
+			failed = true;
+			return false;
 		}
-		tmu_any_dirty[i] = false;
-		flush_buffer(tmu[i].host, 0, tmu[i].host.size);
+		u8 *const host = reinterpret_cast<u8 *>(sl.texels.mapped);
+		VkDeviceSize used = 0;
+		for (int i = 0; i < 2; i++)
+		{
+			if (!tmu_any_dirty[i])
+				continue;
+			for (u32 page = 0; page < tmu_dirty[i].size(); page++)
+			{
+				if (!tmu_dirty[i][page])
+					continue;
+				VkDeviceSize const offset = VkDeviceSize(page) << PAGE_SHIFT;
+				VkDeviceSize const size = std::min<VkDeviceSize>(VkDeviceSize(1) << PAGE_SHIFT, tmu_size[i] - offset);
+				std::memcpy(host + used, tmu_ram[i] + offset, size);
+				texture_bytes += size;
+				VkBufferCopy *const last = tmu_regions[i].empty() ? nullptr : &tmu_regions[i].back();
+				if (last && (last->srcOffset + last->size == used) && (last->dstOffset + last->size == offset))
+					last->size += size;
+				else
+					tmu_regions[i].push_back({ used, offset, size });
+				used += size;
+				tmu_dirty[i][page] = 0;
+			}
+			tmu_any_dirty[i] = false;
+		}
+		flush_buffer(sl.texels, 0, used);
 	}
 
 	// point the descriptors at the device buffers (a missing TMU 1 reads
@@ -1184,7 +1198,7 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 	}
 	for (int i = 0; i < 2; i++)
 		if (!tmu_regions[i].empty())
-			vkCmdCopyBuffer(cmd, tmu[i].host.handle, tmu[i].device.handle, u32(tmu_regions[i].size()), tmu_regions[i].data());
+			vkCmdCopyBuffer(cmd, sl.texels.handle, tmu[i].device.handle, u32(tmu_regions[i].size()), tmu_regions[i].data());
 	static_uploaded = true;
 	VkMemoryBarrier uploaded{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 	uploaded.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
