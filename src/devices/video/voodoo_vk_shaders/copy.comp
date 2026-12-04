@@ -1,0 +1,42 @@
+// license:BSD-3-Clause
+// copyright-holders:njz3
+// 2D screen-to-screen blit out of a colour buffer, on the GPU: each native
+// pixel of the source rectangle (one sample of its magnified pixels) is
+// written in RGB565 into the GPU's copy of the frame buffer memory, which
+// the triangles read their textures from
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(std430, set = 0, binding = 1) buffer ram_t { uint ram[]; };
+
+layout(push_constant) uniform copy_t
+{
+	int sx, sy;         // source corner (native pixels)
+	uint width, height; // rectangle (native pixels)
+	uint dest;          // byte address of the first destination pixel
+	uint stride;        // destination row stride in bytes
+	int scale;          // magnification of the source image
+	uint mask;          // address mask of the memory
+	int step;           // source row of destination row y: sy + y * step
+} pc;
+
+void main()
+{
+	uint index = gl_GlobalInvocationID.x;
+	if (index >= pc.width * pc.height)
+		return;
+	uint x = index % pc.width;
+	uint y = index / pc.width;
+	vec4 color = texelFetch(source, ivec2((pc.sx + int(x)) * pc.scale, (pc.sy + int(y) * pc.step) * pc.scale), 0);
+	uvec3 c = uvec3(color.rgb * 255.0 + 0.5);
+	uint value = ((c.r >> 3) << 11) | ((c.g >> 2) << 5) | (c.b >> 3);
+
+	// 16 bits of a word: the other half may belong to another invocation
+	uint address = (pc.dest + y * pc.stride + x * 2) & pc.mask;
+	uint shift = (address & 2) * 8;
+	uint word = address >> 2;
+	atomicAnd(ram[word], ~(0xffffu << shift));
+	atomicOr(ram[word], value << shift);
+}

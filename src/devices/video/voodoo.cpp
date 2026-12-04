@@ -1102,6 +1102,14 @@ void voodoo_1_device::device_reset()
 //  state
 //-------------------------------------------------
 
+void voodoo_1_device::device_pre_save()
+{
+	// -hires3d: what 2D blits wrote on the GPU is saved with the memory
+	if (m_vk)
+		m_vk->fetch_memory(0, m_fbmask + 1);
+}
+
+
 void voodoo_1_device::device_post_load()
 {
 	// dirty everything so it gets recomputed
@@ -2484,6 +2492,8 @@ u32 voodoo_1_device::reg_fastfill_w(u32 chipmask, u32 regnum, u32 data)
 	}
 	else
 	{
+		if (m_vk && m_vk->memory_on_gpu())
+			hires_native_draw(poly);
 		pixels = m_renderer->enqueue_fastfill(poly);
 		// a narrow target with Vulkan is only drawn natively: it must not take
 		// one of the copies of the colour buffers from a buffer on its way to
@@ -3279,6 +3289,8 @@ s32 voodoo_1_device::triangle()
 	}
 	else
 	{
+		if (m_vk && m_vk->memory_on_gpu())
+			hires_native_draw(poly);
 		pixels = m_renderer->enqueue_triangle(poly, vert);
 		// a narrow target with Vulkan is only drawn natively (see fastfill)
 		if (hires && m_vk && hires_offscreen())
@@ -3738,6 +3750,22 @@ void voodoo_1_device::hires_note_offscreen(u16 const *buffer)
 {
 	m_hires_mirror_offset = u32(reinterpret_cast<u8 const *>(buffer) - m_fbram);
 	m_hires_mirror_rowpixels = m_renderer->rowpixels();
+
+	// blits into it are done natively, the rasterizer reading them there
+	u32 const bytes = m_hires_mirror_rowpixels * std::max<u32>(m_height, 1) * 2;
+	u64 const frame = screen().frame_number();
+	native_target *oldest = &m_native_targets[0];
+	for (native_target &target : m_native_targets)
+	{
+		if ((target.offset == m_hires_mirror_offset) && (target.bytes == bytes))
+		{
+			target.frame = frame;
+			return;
+		}
+		if (target.frame < oldest->frame)
+			oldest = &target;
+	}
+	*oldest = { m_hires_mirror_offset, bytes, frame };
 }
 
 
@@ -3885,6 +3913,7 @@ bool voodoo_1_device::hires_native_fetch(u32 byteoffs, u32 bytes)
 {
 	if (!m_vk || !m_hires_shared)
 		return false;
+	m_vk->fetch_memory(byteoffs, bytes);
 	if (!m_native_stale)
 		return true;
 	u32 const rowpixels = m_hires_rowpixels;
@@ -3910,6 +3939,82 @@ bool voodoo_1_device::hires_native_fetch(u32 byteoffs, u32 bytes)
 		m_native_fetches++;
 	}
 	return true;
+}
+
+
+//-------------------------------------------------
+//  hires_native_draw - the native rasterizer is
+//  about to draw: what it reads (buffers and
+//  textures) must not be only on the GPU
+//-------------------------------------------------
+
+void voodoo_1_device::hires_native_draw(poly_data const &poly)
+{
+	u32 const rowbytes = m_renderer->rowpixels() * 2;
+	u32 const rows = std::max<s32>(poly.clipbottom, 0) + 1;
+	m_vk->fetch_memory(u32(reinterpret_cast<u8 const *>(poly.destbase) - m_fbram), rowbytes * rows);
+	if (poly.depthbase != nullptr)
+		m_vk->fetch_memory(u32(reinterpret_cast<u8 const *>(poly.depthbase) - m_fbram), rowbytes * rows);
+	for (rasterizer_texture const *tex : { poly.tex0, poly.tex1 })
+	{
+		// Banshee and later: the texture memory is the frame buffer memory
+		if (tex == nullptr)
+			continue;
+		u32 first = ~0U, last = 0;
+		for (int lod = 0; lod < 9; lod++)
+		{
+			first = std::min(first, tex->lodoffset(lod));
+			last = std::max(last, tex->lodoffset(lod));
+		}
+		m_vk->fetch_memory(first, last - first + (tex->wmask() + 1) * (tex->hmask() + 1) * 2);
+	}
+}
+
+
+//-------------------------------------------------
+//  hires_gpu_blit - a 2D blit out of a copy of a
+//  colour buffer that only the GPU drew, into
+//  memory that is no buffer: the GPU does it, into
+//  its copy of the memory (Banshee and later);
+//  false to do it natively
+//-------------------------------------------------
+
+bool voodoo_1_device::hires_gpu_blit(u32 srcaddr, u32 srcstride, u32 width, u32 height, u32 dstaddr, u32 dststride)
+{
+	if (!m_vk || !m_hires_shared || !m_native_stale || !hires_wanted() || !width || !height)
+		return false;
+	u32 const rowpixels = m_hires_rowpixels;
+	u32 const size = rowpixels * m_hires_rows * 2;
+	if ((srcstride != rowpixels * 2) || (size == 0))
+		return false;
+
+	// the source: one copy only the GPU drew
+	int slot = -1;
+	for (int i = 0; i < 3; i++)
+		if ((m_hires_slot[i] != ~0U) && (srcaddr >= m_hires_slot[i]) && (srcaddr < m_hires_slot[i] + size))
+			slot = i;
+	if ((slot < 0) || !BIT(m_native_stale, slot))
+		return false;
+	u32 const pixel = (srcaddr - m_hires_slot[slot]) / 2;
+	s32 const sx = pixel % rowpixels, sy = pixel / rowpixels;
+	if ((sx + width > rowpixels) || (sy + height > m_hires_rows))
+		return false;
+
+	// the destination: no buffer, no narrow target the native rasterizer drew lately
+	u64 const dstend = u64(dstaddr) + u64(height - 1) * dststride + width * 2;
+	auto const overlaps = [dstaddr, dstend] (u32 base, u32 bytes) { return (base != ~0U) && (dstend > base) && (dstaddr < u64(base) + bytes); };
+	if (dstend > u64(m_fbmask) + 1)
+		return false;
+	for (int i = 0; i < 3; i++)
+		if (overlaps(m_hires_slot[i], size))
+			return false;
+	if (overlaps(m_auxoffs, size))
+		return false;
+	u64 const frame = screen().frame_number();
+	for (native_target const &target : m_native_targets)
+		if ((target.bytes != 0) && (target.frame + 2 >= frame) && overlaps(target.offset, target.bytes))
+			return false;
+	return m_vk->copy_to_memory(slot, sx, sy, width, height, dstaddr, dststride);
 }
 
 

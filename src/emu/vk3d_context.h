@@ -91,6 +91,7 @@
 	X(vkCreatePipelineLayout) \
 	X(vkDestroyPipelineLayout) \
 	X(vkCreateGraphicsPipelines) \
+	X(vkCreateComputePipelines) \
 	X(vkDestroyPipeline) \
 	X(vkCmdPipelineBarrier) \
 	X(vkCmdCopyBuffer) \
@@ -107,6 +108,7 @@
 	X(vkCmdSetScissor) \
 	X(vkCmdPushConstants) \
 	X(vkCmdClearAttachments) \
+	X(vkCmdDispatch) \
 	X(vkCmdDraw)
 
 

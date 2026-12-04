@@ -520,6 +520,7 @@ protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_stop() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_pre_save() override;
 	virtual void device_post_load() override;
 
 	// system management
@@ -655,6 +656,8 @@ protected:
 	void hires_native_read();
 	void hires_gpu_drew(voodoo::poly_data const &poly);
 	bool hires_native_fetch(u32 byteoffs, u32 bytes);
+	void hires_native_draw(voodoo::poly_data const &poly);
+	bool hires_gpu_blit(u32 srcaddr, u32 srcstride, u32 width, u32 height, u32 dstaddr, u32 dststride);
 	virtual bool hires_clut(u8 *lut);
 	void recycle_renderer();
 	s32 estimated_pixels(voodoo::poly_data const &poly, voodoo::voodoo_renderer::vertex_t const *vert) const;
@@ -723,6 +726,8 @@ protected:
 	u32 m_native_restarts = 0;               // statistics: reads that restarted the native rasterizer
 	u8 m_native_stale = 0;                   // copies drawn by the GPU alone (bits 0-2), and the depth buffer (bit 3)
 	u32 m_native_fetches = 0;                // statistics: copies read back into the native memory instead
+	struct native_target { u32 offset, bytes; u64 frame; };
+	native_target m_native_targets[8] = { };  // narrow targets drawn natively lately (blits into them stay native)
 	bool m_hires_overlaid = false;           // the driver draws over the high-resolution frame
 
 	// the high-resolution output was shown lately (a Voodoo that is not

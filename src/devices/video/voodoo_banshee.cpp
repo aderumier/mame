@@ -1738,10 +1738,14 @@ void voodoo_banshee_device::screen_to_screen_blit(u32 srcx, u32 srcy)
 	u8 const r0 = BIT(rop, 0) ? 0xff : 0, r1 = BIT(rop, 1) ? 0xff : 0;
 	u8 const r2 = BIT(rop, 2) ? 0xff : 0, r3 = BIT(rop, 3) ? 0xff : 0;
 
+	// -hires3d: a copy out of what only the GPU drew is done there
+	bool const gpu = (rop == 0xcc) && (bpp == 2) && (span > 0) && (x0 >= 0) && (y0 >= 0) && (sx >= 0) && (sy >= 0) &&
+			hires_gpu_blit(srcbase + sy * srcstride + sx * 2, srcstride, x1 - x0, y1 - y0, dstbase + y0 * dststride + x0 * 2, dststride);
+
 	// rows (and bytes) go in the direction the command gives, as on the hardware, so that
 	// overlapping rectangles copy correctly without a temporary buffer
 	s64 const fbsize = s64(m_fbmask) + 1;
-	for (s32 i = 0; i < y1 - y0 && span > 0; i++)
+	for (s32 i = 0; i < y1 - y0 && span > 0 && !gpu; i++)
 	{
 		s32 const row = (dy > 0) ? i : (y1 - y0 - 1 - i);
 		s64 const srcrow = s64(srcbase) + s64(sy + row) * srcstride + s64(sx) * bpp;

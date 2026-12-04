@@ -93,6 +93,19 @@ public:
 	// 256 red, green and blue values, or is nullptr
 	bool read(int buffer, bitmap_rgb32 &dest, rectangle const &hclip, s32 xoffs, s32 yoffs, u8 const *lut);
 
+	// 2D blit of a rectangle of a colour buffer (native pixels) into the
+	// texture memory of TMU 0, as RGB565 rows of stride bytes from byte
+	// address dest, on the GPU: the emulated memory does not get it until
+	// fetch_memory() (or tmu_written(), which calls it); false if it cannot
+	bool copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride);
+
+	// the emulated memory of TMU 0 is about to be read natively: copy back
+	// what the GPU blitted into that range
+	void fetch_memory(u32 offset, u32 bytes);
+
+	// some of the memory is only up to date on the GPU
+	bool memory_on_gpu() const;
+
 	// draw what is pending and copy a buffer back at the native resolution,
 	// as RGB565 (rowpixels by rows, the layout of set_layout); for the
 	// native frame buffer when only the GPU drew it; false if it cannot

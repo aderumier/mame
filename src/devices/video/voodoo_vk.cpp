@@ -54,6 +54,9 @@ u32 const s_present_vert[] = {
 u32 const s_present_frag[] = {
 #include "voodoo_vk_shaders/present.frag.spv.inc"
 };
+u32 const s_copy_comp[] = {
+#include "voodoo_vk_shaders/copy.comp.spv.inc"
+};
 
 constexpr VkFormat COLOR_FORMAT = VK_FORMAT_B8G8R8A8_UNORM;
 constexpr VkFormat DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
@@ -73,7 +76,7 @@ constexpr u32 KEY_ALPHA_WRITE = 1 << 17;
 constexpr u32 KEY_LFB_COLOR = 0x80000000;
 constexpr u32 KEY_LFB_DEPTH = 0x80000001;
 
-enum command_type : u8 { CMD_TRIANGLES, CMD_CLEAR, CMD_LFB_COLOR, CMD_LFB_DEPTH };
+enum command_type : u8 { CMD_TRIANGLES, CMD_CLEAR, CMD_LFB_COLOR, CMD_LFB_DEPTH, CMD_COPY };
 
 struct command
 {
@@ -87,6 +90,9 @@ struct command
 	u32 count;
 	u32 color;          // clear colour
 	float depth;        // clear depth
+	u32 dest;           // copy: byte address of the first destination pixel
+	u32 stride;         // copy: destination row stride in bytes
+	s32 step;           // copy: source row of destination row y is rect.offset.y + y * step
 };
 
 inline u32 float_bits(float value)
@@ -180,6 +186,25 @@ struct voodoo_vk::impl : vk3d_context
 	VkPipeline present_pipeline = VK_NULL_HANDLE;
 	image display;
 	VkFramebuffer display_framebuffer = VK_NULL_HANDLE;
+
+	// 2D blits out of a colour buffer into the texture memory (copy.comp);
+	// the pages they write hold data the emulated memory lacks until they
+	// are downloaded
+	VkDescriptorSetLayout copy_set_layout = VK_NULL_HANDLE;
+	VkPipelineLayout copy_layout = VK_NULL_HANDLE;
+	VkDescriptorPool copy_pool = VK_NULL_HANDLE;
+	VkDescriptorSet copy_sets[3]{};
+	VkShaderModule copy_module = VK_NULL_HANDLE;   // owned by vk3d_context
+	VkPipeline copy_pipeline = VK_NULL_HANDLE;
+	struct copy_area { u32 dest, stride, bytes, rows; };
+	std::vector<copy_area> gpu_areas; // written since the last download
+	std::vector<u8> gpu_pages;  // pages of TMU 0 they touch
+	u32 gpu_page_count = 0;
+	buffer download;            // host copy of the pages downloaded
+	u32 copies = 0;
+	u32 downloads = 0;
+	osd_ticks_t download_wait_ticks = 0;
+	u64 download_bytes = 0;
 	buffer clut;                // 3 x 256 words
 	bool clut_linear = true;
 
@@ -283,6 +308,9 @@ struct voodoo_vk::impl : vk3d_context
 
 	bool init(std::string &error);
 	bool init_present(std::string &error);
+	bool init_copy(std::string &error);
+	void download_areas();
+	void forget_areas();
 	VkPipeline pipeline(u32 key);
 	bool create_targets();
 	void destroy_targets();
@@ -309,6 +337,8 @@ struct voodoo_vk::impl : vk3d_context
 
 voodoo_vk::impl::~impl()
 {
+	if (copies || downloads)
+		osd_printf_verbose("voodoo_vk: %u blits on the GPU, %u downloads of their memory (%.1f MB, %.1f ms waiting)\n", copies, downloads, download_bytes / 1048576.0, download_wait_ticks * 1000.0 / osd_ticks_per_second());
 	if (flushes)
 		osd_printf_verbose("voodoo_vk: of the waits, %.1f ms before texture uploads, %.1f ms reading back for the native frame buffer\n", tmu_wait_ticks * 1000.0 / osd_ticks_per_second(), native_wait_ticks * 1000.0 / osd_ticks_per_second());
 	if (flushes)
@@ -337,6 +367,15 @@ voodoo_vk::impl::~impl()
 			vkDestroyPipeline(device, entry.second, nullptr);
 		if (present_pipeline)
 			vkDestroyPipeline(device, present_pipeline, nullptr);
+		if (copy_pipeline)
+			vkDestroyPipeline(device, copy_pipeline, nullptr);
+		if (copy_layout)
+			vkDestroyPipelineLayout(device, copy_layout, nullptr);
+		if (copy_pool)
+			vkDestroyDescriptorPool(device, copy_pool, nullptr);
+		if (copy_set_layout)
+			vkDestroyDescriptorSetLayout(device, copy_set_layout, nullptr);
+		destroy_buffer(download);
 		if (present_layout)
 			vkDestroyPipelineLayout(device, present_layout, nullptr);
 		if (present_pool)
@@ -489,6 +528,8 @@ bool voodoo_vk::impl::init(std::string &error)
 	}
 	if (!init_present(error))
 		return false;
+	if (!init_copy(error))
+		return false;
 
 	// command buffers and fences of the batches
 	for (slot &target : slots)
@@ -508,6 +549,174 @@ bool voodoo_vk::impl::init(std::string &error)
 
 	lookup_data.resize(VKL_STATIC_SIZE);
 	return true;
+}
+
+
+bool voodoo_vk::impl::init_copy(std::string &error)
+{
+	VkDescriptorSetLayoutBinding bindings[2]{};
+	bindings[0].binding = 0;
+	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	bindings[0].descriptorCount = 1;
+	bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[1].binding = 1;
+	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[1].descriptorCount = 1;
+	bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	VkDescriptorSetLayoutCreateInfo set_info{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	set_info.bindingCount = 2;
+	set_info.pBindings = bindings;
+	if (vkCreateDescriptorSetLayout(device, &set_info, nullptr, &copy_set_layout) != VK_SUCCESS)
+	{
+		error = "copy descriptor layout creation failed";
+		return false;
+	}
+	VkPushConstantRange push_range{ VK_SHADER_STAGE_COMPUTE_BIT, 0, 36 };
+	VkPipelineLayoutCreateInfo layout_info{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	layout_info.setLayoutCount = 1;
+	layout_info.pSetLayouts = &copy_set_layout;
+	layout_info.pushConstantRangeCount = 1;
+	layout_info.pPushConstantRanges = &push_range;
+	if (vkCreatePipelineLayout(device, &layout_info, nullptr, &copy_layout) != VK_SUCCESS)
+	{
+		error = "copy pipeline layout creation failed";
+		return false;
+	}
+	VkDescriptorPoolSize pool_sizes[2]{ { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 } };
+	VkDescriptorPoolCreateInfo pool_info{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	pool_info.maxSets = 3;
+	pool_info.poolSizeCount = 2;
+	pool_info.pPoolSizes = pool_sizes;
+	if (vkCreateDescriptorPool(device, &pool_info, nullptr, &copy_pool) != VK_SUCCESS)
+	{
+		error = "copy descriptor pool creation failed";
+		return false;
+	}
+	VkDescriptorSetLayout const layouts[3] = { copy_set_layout, copy_set_layout, copy_set_layout };
+	VkDescriptorSetAllocateInfo alloc{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	alloc.descriptorPool = copy_pool;
+	alloc.descriptorSetCount = 3;
+	alloc.pSetLayouts = layouts;
+	if (vkAllocateDescriptorSets(device, &alloc, copy_sets) != VK_SUCCESS)
+	{
+		error = "copy descriptor set allocation failed";
+		return false;
+	}
+	copy_module = create_module(s_copy_comp, sizeof(s_copy_comp));
+	if (!copy_module)
+	{
+		error = "copy shader rejected";
+		return false;
+	}
+	VkComputePipelineCreateInfo info{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+	info.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+	info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	info.stage.module = copy_module;
+	info.stage.pName = "main";
+	info.layout = copy_layout;
+	if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &copy_pipeline) != VK_SUCCESS)
+	{
+		error = "copy pipeline creation failed";
+		return false;
+	}
+	return true;
+}
+
+
+//-------------------------------------------------
+//  download_areas - copy what the 2D blits wrote
+//  on the GPU back into the emulated memory, only
+//  their rows (the native rasterizer may have drawn
+//  around them), waiting for the GPU
+//-------------------------------------------------
+
+void voodoo_vk::impl::forget_areas()
+{
+	gpu_areas.clear();
+	std::fill(gpu_pages.begin(), gpu_pages.end(), 0);
+	gpu_page_count = 0;
+}
+
+
+void voodoo_vk::impl::download_areas()
+{
+	// the pending work first, then a batch of copies out of the device buffer
+	flush(-1, false);
+	if (failed || !tmu[0].device.handle || gpu_areas.empty())
+	{
+		forget_areas();
+		return;
+	}
+	std::vector<VkBufferCopy> regions;
+	VkDeviceSize bytes = 0;
+	for (copy_area const &area : gpu_areas)
+		for (u32 row = 0; row < area.rows; row++)
+		{
+			VkDeviceSize const offset = area.dest + VkDeviceSize(row) * area.stride;
+			if (!regions.empty() && (regions.back().srcOffset + regions.back().size == offset))
+				regions.back().size += area.bytes;
+			else
+				regions.push_back({ offset, bytes, area.bytes });
+			bytes += area.bytes;
+		}
+	if (download.size < bytes)
+	{
+		destroy_buffer(download);
+		if (!create_buffer(download, std::max<VkDeviceSize>(bytes, 64 * 1024), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
+		{
+			failed = true;
+			forget_areas();
+			return;
+		}
+	}
+	slot &sl = slots[next_slot];
+	next_slot = (next_slot + 1) % SLOTS;
+	wait_slot(sl);
+	VkCommandBuffer const cmd = sl.cmd;
+	vkResetCommandBuffer(cmd, 0);
+	VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cmd, &begin);
+	VkMemoryBarrier written{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	written.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &written, 0, nullptr, 0, nullptr);
+	vkCmdCopyBuffer(cmd, tmu[0].device.handle, download.handle, u32(regions.size()), regions.data());
+	VkMemoryBarrier host{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+	vkEndCommandBuffer(cmd);
+	VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers = &cmd;
+	vkResetFences(device, 1, &sl.fence);
+	if (vkQueueSubmit(queue, 1, &submit, sl.fence) != VK_SUCCESS)
+	{
+		failed = true;
+		forget_areas();
+		return;
+	}
+	sl.busy = true;
+	osd_ticks_t const w0 = wait_ticks;
+	wait_slot(sl);
+	download_wait_ticks += wait_ticks - w0;
+	if (!download.coherent)
+	{
+		VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+		range.memory = download.memory;
+		range.size = VK_WHOLE_SIZE;
+		vkInvalidateMappedMemoryRanges(device, 1, &range);
+	}
+
+	// the emulated memory is the TMU memory given to set_tmu_memory
+	u8 *const ram = const_cast<u8 *>(tmu_ram[0]);
+	u8 const *const src = reinterpret_cast<u8 const *>(download.mapped);
+	for (VkBufferCopy const &region : regions)
+		std::memcpy(ram + region.srcOffset, src + region.dstOffset, region.size);
+	forget_areas();
+	downloads++;
+	download_bytes += bytes;
 }
 
 
@@ -806,6 +1015,18 @@ bool voodoo_vk::impl::create_targets()
 		vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
 	}
 
+	for (int i = 0; i < 3; i++)
+	{
+		VkDescriptorImageInfo image_info{ present_sampler, color[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+		write.dstSet = copy_sets[i];
+		write.dstBinding = 0;
+		write.descriptorCount = 1;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		write.pImageInfo = &image_info;
+		vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+	}
+
 	for (readback_entry &entry : readback)
 	{
 		entry.buffer = -1;
@@ -854,7 +1075,7 @@ bool voodoo_vk::impl::ensure_stream(stream &s, VkDeviceSize bytes)
 	destroy_buffer(s.device);
 	VkDeviceSize const size = std::max<VkDeviceSize>(bytes * 3 / 2, 64 * 1024);
 	descriptors_dirty = true;
-	return create_device_buffer(s.device, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+	return create_device_buffer(s.device, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
 }
 
 
@@ -995,11 +1216,11 @@ VkRect2D voodoo_vk::impl::clip(s32 left, s32 top, s32 right, s32 bottom) const
 
 void voodoo_vk::impl::add(command const &cmd)
 {
-	if (cmd.type != CMD_LFB_DEPTH)
+	if ((cmd.type != CMD_LFB_DEPTH) && (cmd.type != CMD_COPY))
 		versions[cmd.buffer]++;
 
 	// extend the previous command when nothing changes in between
-	if (!commands.empty() && (cmd.type != CMD_CLEAR))
+	if (!commands.empty() && (cmd.type != CMD_CLEAR) && (cmd.type != CMD_COPY))
 	{
 		command &last = commands.back();
 		if ((last.type == cmd.type) && (last.buffer == cmd.buffer) && (last.key == cmd.key) &&
@@ -1173,6 +1394,21 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 			writes[i].pBufferInfo = &infos[i];
 		}
 		vkUpdateDescriptorSets(device, VKB_COUNT, writes, 0, nullptr);
+		if (tmu[0].device.handle)
+		{
+			VkDescriptorBufferInfo ram_info{ tmu[0].device.handle, 0, VK_WHOLE_SIZE };
+			VkWriteDescriptorSet copy_writes[3];
+			for (int i = 0; i < 3; i++)
+			{
+				copy_writes[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+				copy_writes[i].dstSet = copy_sets[i];
+				copy_writes[i].dstBinding = 1;
+				copy_writes[i].descriptorCount = 1;
+				copy_writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+				copy_writes[i].pBufferInfo = &ram_info;
+			}
+			vkUpdateDescriptorSets(device, 3, copy_writes, 0, nullptr);
+		}
 		descriptors_dirty = false;
 	}
 
@@ -1184,9 +1420,9 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 
 	// uploads, once the previous batch is done reading the device buffers
 	VkMemoryBarrier reused{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-	reused.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	reused.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 	reused.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &reused, 0, nullptr, 0, nullptr);
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &reused, 0, nullptr, 0, nullptr);
 	VkDeviceSize const copy_start[DATA_COUNT] = { 0, 0, lookup_start * 4, 0 };
 	VkDeviceSize const copy_bytes[DATA_COUNT] = { record_data.size() * 4, offset_data.size() * 4, (lookup_data.size() - lookup_start) * 4, pixel_data.size() * 4 };
 	for (int i = 0; i < DATA_COUNT; i++)
@@ -1202,14 +1438,98 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 	static_uploaded = true;
 	VkMemoryBarrier uploaded{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 	uploaded.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	uploaded.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &uploaded, 0, nullptr, 0, nullptr);
+	uploaded.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &uploaded, 0, nullptr, 0, nullptr);
 
 	// replay the commands
 	int current = -1;
 	u32 bound = ~0U;
+	size_t skip_until = 0;
+	bool skipping = false;
 	for (command const &c : commands)
 	{
+		if (skipping)
+		{
+			if (size_t(&c - commands.data()) < skip_until)
+				continue;
+			skipping = false;
+			continue;
+		}
+		if (c.type == CMD_COPY)
+		{
+			// outside the render pass: the colour buffers are read as textures;
+			// a run of copies shares the barriers
+			if (current >= 0)
+				vkCmdEndRenderPass(cmd);
+			current = -1;
+			bound = ~0U;
+			size_t const first = size_t(&c - commands.data());
+			size_t last = first;
+			while ((last + 1 < commands.size()) && (commands[last + 1].type == CMD_COPY))
+				last++;
+			bool used[3]{};
+			for (size_t i = first; i <= last; i++)
+				used[commands[i].buffer] = color_ready[commands[i].buffer];
+			VkImageMemoryBarrier barriers[3];
+			u32 count = 0;
+			for (int i = 0; i < 3; i++)
+				if (used[i])
+				{
+					VkImageMemoryBarrier &barrier = barriers[count++];
+					barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+					barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					barrier.image = color[i].handle;
+					barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+					barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+					barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+					barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+					barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				}
+			// the triangles before read the memory the copies write
+			VkMemoryBarrier reads{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+			reads.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			reads.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &reads, 0, nullptr, count, barriers);
+			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipeline);
+			for (size_t i = first; i <= last; i++)
+			{
+				command const &copy = commands[i];
+				if (!used[copy.buffer] || !copy.rect.extent.width || !copy.rect.extent.height)
+					continue;
+				// in order: a later copy into the same place wins
+				if (i != first)
+				{
+					VkMemoryBarrier order{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+					order.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+					order.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+					vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &order, 0, nullptr, 0, nullptr);
+				}
+				vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, copy_layout, 0, 1, &copy_sets[copy.buffer], 0, nullptr);
+				struct { s32 sx, sy; u32 width, height, dest, stride; s32 scale; u32 mask; s32 step; } const push = {
+						copy.rect.offset.x, copy.rect.offset.y, copy.rect.extent.width, copy.rect.extent.height, copy.dest, copy.stride, scale, tmu_size[0] - 1, copy.step };
+				vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+				vkCmdDispatch(cmd, (copy.rect.extent.width * copy.rect.extent.height + 63) / 64, 1, 1);
+			}
+			// back to drawing; the triangles after read the memory written
+			for (u32 i = 0; i < count; i++)
+			{
+				barriers[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				barriers[i].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+				barriers[i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				barriers[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			}
+			VkMemoryBarrier written{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+			written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			written.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					0, 1, &written, 0, nullptr, count, barriers);
+			skip_until = last;
+			skipping = last > first;
+			continue;
+		}
 		if (c.buffer != current)
 		{
 			if (current >= 0)
@@ -1508,6 +1828,12 @@ void voodoo_vk::set_tmu_memory(int tmu, u8 const *ram, u32 size)
 	m->tmu_size[tmu] = size;
 	m->tmu_dirty[tmu].assign((size + (1 << PAGE_SHIFT) - 1) >> PAGE_SHIFT, 1);
 	m->tmu_any_dirty[tmu] = true;
+	if (tmu == 0)
+	{
+		m->gpu_areas.clear();
+		m->gpu_pages.assign(m->tmu_dirty[0].size(), 0);
+		m->gpu_page_count = 0;
+	}
 }
 
 
@@ -1517,10 +1843,19 @@ void voodoo_vk::tmu_written(int tmu, u8 const *ptr, u32 bytes)
 	if (!s.tmu_ram[tmu] || (ptr < s.tmu_ram[tmu]) || (ptr + bytes > s.tmu_ram[tmu] + s.tmu_size[tmu]))
 		return;
 
+	// pages a 2D blit wrote on the GPU come back before the memory changes
+	u32 const offset = u32(ptr - s.tmu_ram[tmu]);
+	if ((tmu == 0) && s.gpu_page_count)
+		for (u32 page = offset >> PAGE_SHIFT; page <= ((offset + bytes - 1) >> PAGE_SHIFT); page++)
+			if (s.gpu_pages[page])
+			{
+				s.download_areas();
+				break;
+			}
+
 	// triangles already recorded must see the old texels
 	if (s.textured_pending)
 		s.flush(-1, false);
-	u32 const offset = u32(ptr - s.tmu_ram[tmu]);
 	for (u32 page = offset >> PAGE_SHIFT; page <= ((offset + bytes - 1) >> PAGE_SHIFT); page++)
 		s.tmu_dirty[tmu][page] = 1;
 	s.tmu_any_dirty[tmu] = true;
@@ -1532,6 +1867,7 @@ void voodoo_vk::tmu_reload()
 	impl &s = *m;
 	if (s.textured_pending)
 		s.flush(-1, false);
+	s.forget_areas();
 	for (int tmu = 0; tmu < 2; tmu++)
 		if (s.tmu_ram[tmu])
 		{
@@ -1798,6 +2134,87 @@ bool voodoo_vk::read(int buffer, bitmap_rgb32 &dest, rectangle const &hclip, s32
 	}
 	return true;
 }
+
+bool voodoo_vk::copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride)
+{
+	impl &s = *m;
+	if ((buffer < 0) || (buffer > 2) || !s.width || !s.copy_pipeline || !s.tmu_ram[0] || !width || !height ||
+			(sx < 0) || (sy < 0) || (sx + width > s.rowpixels) || (sy + height > s.rows) || (stride & 1) || (dest & 1))
+		return false;
+	u64 const end = u64(dest) + u64(height - 1) * stride + width * 2;
+	if (end > s.tmu_size[0])
+		return false;
+
+	// the pending uploads of these pages must come before the copy, which
+	// flush() does; a download of the pages would see the copy
+	s.copies++;
+	command *const last = s.commands.empty() ? nullptr : &s.commands.back();
+	if (last && (last->type == CMD_COPY) && (last->buffer == buffer) && (last->stride == stride) && (last->rect.offset.x == sx) &&
+			(last->rect.extent.width == width) && (dest == last->dest + last->rect.extent.height * stride))
+	{
+		// the next rows of the previous copy, going down or up the source
+		s32 const rows = s32(last->rect.extent.height);
+		if ((last->step == 1) && (sy == last->rect.offset.y + rows))
+		{
+			last->rect.extent.height += height;
+			s.gpu_areas.back().rows += height;
+			goto pages;
+		}
+		if ((height == 1) && (sy == last->rect.offset.y - rows) && ((last->step == -1) || (rows == 1)))
+		{
+			last->step = -1;
+			last->rect.extent.height += 1;
+			s.gpu_areas.back().rows += 1;
+			goto pages;
+		}
+	}
+	{
+		command cmd{};
+		cmd.type = CMD_COPY;
+		cmd.buffer = s8(buffer);
+		cmd.rect = { { sx, sy }, { width, height } };
+		cmd.dest = dest;
+		cmd.stride = stride;
+		cmd.step = 1;
+		s.add(cmd);
+	}
+	s.gpu_areas.push_back({ dest, stride, width * 2, height });
+pages:
+	for (u32 row = 0; row < height; row++)
+	{
+		u32 const first = (dest + row * stride) >> PAGE_SHIFT;
+		u32 const last = (dest + row * stride + width * 2 - 1) >> PAGE_SHIFT;
+		for (u32 page = first; page <= last; page++)
+			if (!s.gpu_pages[page])
+			{
+				s.gpu_pages[page] = 1;
+				s.gpu_page_count++;
+			}
+	}
+	return true;
+}
+
+
+void voodoo_vk::fetch_memory(u32 offset, u32 bytes)
+{
+	impl &s = *m;
+	if (!s.gpu_page_count || !bytes || !s.tmu_ram[0] || (offset >= s.tmu_size[0]))
+		return;
+	u32 const last = std::min<u32>(offset + bytes - 1, s.tmu_size[0] - 1) >> PAGE_SHIFT;
+	for (u32 page = offset >> PAGE_SHIFT; page <= last; page++)
+		if (s.gpu_pages[page])
+		{
+			s.download_areas();
+			return;
+		}
+}
+
+
+bool voodoo_vk::memory_on_gpu() const
+{
+	return m->gpu_page_count != 0;
+}
+
 
 bool voodoo_vk::read_native(int buffer, u16 *dest, u32 rowpixels, u32 rows)
 {
