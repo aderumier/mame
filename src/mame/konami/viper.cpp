@@ -653,7 +653,9 @@ public:
 		m_analog_input(*this, "AN%u", 0U),
 		m_gun_input(*this, "GUN%u", 0U),
 		m_io_ppp_sensors(*this, "SENSOR%u", 1U),
-		m_dmadac(*this, { "dacr", "dacl" })
+		m_dmadac(*this, { "dacr", "dacl" }),
+		m_rifle_x(*this, "RIFLE_X"),
+		m_rifle_y(*this, "RIFLE_Y")
 	{
 	}
 
@@ -846,6 +848,27 @@ private:
 	required_ioport_array<4> m_gun_input;
 	optional_ioport_array<4> m_io_ppp_sensors;
 	required_device_array<dmadac_sound_device, 2> m_dmadac;
+
+	// Silent Scope rifle: its two potentiometers through an ADC12138, whose
+	// serial lines are bits of 0xffe20000 (writes) and 0xffe28000 (reads)
+	optional_ioport m_rifle_x;
+	optional_ioport m_rifle_y;
+	struct rifle_adc_state
+	{
+		u8 selected = 0;
+		u8 di = 0;
+		u8 sclk = 0;
+		u8 dout = 0;
+		u8 ready = 1;
+		u8 instruction = 0;
+		u8 instruction_bits = 0;
+		u8 output_bits = 0;
+		u16 output = 0;
+	} m_rifle_adc;
+	void rifle_adc_w(u8 data);
+	u8 rifle_adc_r();
+	void rifle_adc_decode();
+	u16 rifle_adc_channel(int channel);
 };
 
 class viper_subscreen_state : public viper_state
@@ -901,7 +924,12 @@ void viper_subscreen_state::video_start()
 // TODO: we need to read the secondary TV out for nothing atm, otherwise sscopefh (at least) will hang (???)
 uint32_t viper_subscreen_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	m_voodoo->update(screen.frame_number() & 1 ? *m_voodoo_buf : *m_ttl_buf, cliprect);
+	// the frames in between show the TV out (the scope's own screen, not
+	// emulated): drawing them, even unseen, would replace the -hires3d frame,
+	// which the display then shows every other frame
+	if (!(screen.frame_number() & 1))
+		return UPDATE_HAS_NOT_CHANGED;
+	m_voodoo->update(*m_voodoo_buf, cliprect);
 
 	copybitmap(bitmap, *m_voodoo_buf, 0, 0, cliprect.min_x, cliprect.min_y, cliprect);
 	return 0;
@@ -2287,8 +2315,17 @@ INPUT_PORTS_START( mocapb )
 	// TODO: Right Glove Bottom-Top
 INPUT_PORTS_END
 
+INPUT_PORTS_START( sscope_rifle )
+	PORT_START("RIFLE_X")
+	PORT_BIT( 0x7ff, 0x400, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x000, 0x7ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(15)
+
+	PORT_START("RIFLE_Y")
+	PORT_BIT( 0x7ff, 0x400, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x000, 0x7ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(15)
+INPUT_PORTS_END
+
 INPUT_PORTS_START( sscopefh )
 	PORT_INCLUDE( viper )
+	PORT_INCLUDE( sscope_rifle )
 
 	PORT_MODIFY("IN2")
 	PORT_DIPNAME( 0x04, 0x00, "DIP2" ) PORT_DIPLOCATION("SW:2") // Without this switched on, the screen will be static
@@ -2315,6 +2352,7 @@ INPUT_PORTS_END
 
 INPUT_PORTS_START( sogeki )
 	PORT_INCLUDE( viper )
+	PORT_INCLUDE( sscope_rifle )
 
 	PORT_MODIFY("IN2")
 	PORT_DIPNAME( 0x08, 0x00, "Memory Card Check On Boot" ) PORT_DIPLOCATION("SW:1")
@@ -2812,6 +2850,108 @@ void viper_state::machine_start()
 
 	m_unk_serial_bit_w = 0;
 	std::fill(std::begin(m_unk_serial_regs), std::end(m_unk_serial_regs), 0);
+
+	// Silent Scope: the rifle ADC replaces the motor port and the status byte
+	if (m_rifle_x.found() && m_rifle_y.found())
+	{
+		address_space &space = m_maincpu->space(AS_PROGRAM);
+		space.install_write_handler(0xffe20000, 0xffe20007, emu::rw_delegate(*this, FUNC(viper_state::rifle_adc_w)), 0xff00000000000000U);
+		space.install_read_handler(0xffe28000, 0xffe28007, emu::rw_delegate(*this, FUNC(viper_state::rifle_adc_r)), 0xff00000000000000U);
+		save_item(STRUCT_MEMBER(m_rifle_adc, selected));
+		save_item(STRUCT_MEMBER(m_rifle_adc, di));
+		save_item(STRUCT_MEMBER(m_rifle_adc, sclk));
+		save_item(STRUCT_MEMBER(m_rifle_adc, dout));
+		save_item(STRUCT_MEMBER(m_rifle_adc, ready));
+		save_item(STRUCT_MEMBER(m_rifle_adc, instruction));
+		save_item(STRUCT_MEMBER(m_rifle_adc, instruction_bits));
+		save_item(STRUCT_MEMBER(m_rifle_adc, output_bits));
+		save_item(STRUCT_MEMBER(m_rifle_adc, output));
+	}
+}
+
+
+/*
+    Silent Scope rifle ADC (ADC12138), bit-banged by the game:
+
+    0xffe20000 (write)  bit 6  chip selected (high)
+                        bit 5  data in, inverted
+                        bit 4  serial clock, inverted
+    0xffe28000 (read)   bit 2  data out
+                        bit 0  ready
+
+    An instruction is 8 bits shifted in on rising clock edges while selected;
+    it is decoded when the chip is deselected. 0x80-0xf0 (low nibble 0)
+    converts a multiplexer address (12 bits and sign, MSB first), which is
+    shifted out on the falling clock edges of the next transaction; 0x0c
+    reads the status, the others configure the chip. Channel 0 is the rifle
+    X, channel 1 its Y (up is high), 1..2047 over the screen.
+*/
+
+u16 viper_state::rifle_adc_channel(int channel)
+{
+	if (channel == 0)
+		return std::max<u16>(m_rifle_x->read() & 0x7ff, 1);
+	if (channel == 1)
+		return std::max<u16>(0x7ff - (m_rifle_y->read() & 0x7ff), 1);
+	return 0;
+}
+
+void viper_state::rifle_adc_decode()
+{
+	// multiplexer address to channel, as the single-ended inputs are numbered
+	static constexpr u8 s_channel[8] = { 0, 2, 4, 6, 1, 3, 5, 7 };
+	u8 const op = m_rifle_adc.instruction;
+	if (op == 0x0c)
+		m_rifle_adc.output = 0;
+	else if ((op >= 0x80) && !(op & 0x0f))
+		m_rifle_adc.output = rifle_adc_channel(s_channel[(op >> 4) - 8]) & 0x1fff;
+	else if (((op & 0xfd) != 0x08) && (op != 0x0e) && (op != 0x0f) && (op != 0x8d))
+		LOG("rifle ADC: unsupported instruction %02x\n", op);
+	m_rifle_adc.ready = 1;
+}
+
+void viper_state::rifle_adc_w(u8 data)
+{
+	auto &adc = m_rifle_adc;
+	adc.di = BIT(~data, 5);
+
+	// chip select: a transaction starts, or ends with its instruction
+	u8 const selected = BIT(data, 6);
+	if (selected != adc.selected)
+	{
+		adc.selected = selected;
+		if (selected)
+		{
+			adc.instruction = 0;
+			adc.instruction_bits = 0;
+			adc.output_bits = 0;
+			adc.dout = BIT(adc.output, 12);
+		}
+		else if (adc.instruction_bits == 8)
+			rifle_adc_decode();
+	}
+
+	// instruction bits in on the rising edges, result bits out on the falling ones
+	u8 const sclk = BIT(~data, 4);
+	if (sclk != adc.sclk)
+	{
+		adc.sclk = sclk;
+		if (adc.selected && sclk && (adc.instruction_bits < 8))
+		{
+			adc.instruction = (adc.instruction << 1) | adc.di;
+			adc.instruction_bits++;
+		}
+		else if (adc.selected && !sclk && (adc.output_bits < 12))
+		{
+			adc.output_bits++;
+			adc.dout = BIT(adc.output, 12 - adc.output_bits);
+		}
+	}
+}
+
+u8 viper_state::rifle_adc_r()
+{
+	return (m_rifle_adc.dout << 2) | m_rifle_adc.ready;
 }
 
 void viper_state::machine_reset()
