@@ -653,6 +653,8 @@ protected:
 	void hires_mem_written(u32 byteoffs, u32 bytes);
 	bool hires_in_buffers(u32 byteoffs, u32 bytes) const;
 	void hires_native_read();
+	void hires_gpu_drew(voodoo::poly_data const &poly);
+	bool hires_native_fetch(u32 byteoffs, u32 bytes);
 	virtual bool hires_clut(u8 *lut);
 	void recycle_renderer();
 	s32 estimated_pixels(voodoo::poly_data const &poly, voodoo::voodoo_renderer::vertex_t const *vert) const;
@@ -719,6 +721,8 @@ protected:
 	u64 m_hires_uses = 0;
 	u64 m_native_until = 0;                  // the CPU read the frame buffer: native rasterizer until this frame
 	u32 m_native_restarts = 0;               // statistics: reads that restarted the native rasterizer
+	u8 m_native_stale = 0;                   // copies drawn by the GPU alone (bits 0-2), and the depth buffer (bit 3)
+	u32 m_native_fetches = 0;                // statistics: copies read back into the native memory instead
 	bool m_hires_overlaid = false;           // the driver draws over the high-resolution frame
 
 	// the high-resolution output was shown lately (a Voodoo that is not

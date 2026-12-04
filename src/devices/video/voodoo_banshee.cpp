@@ -334,7 +334,7 @@ u32 voodoo_banshee_device::read_lfb(offs_t offset, u32 mem_mask)
 	if (addr <= m_fbmask)
 	{
 		m_renderer->wait("read_lfb");
-		if (m_vk && hires_in_buffers(addr, 4))
+		if (m_vk && !hires_native_fetch(addr, 4) && hires_in_buffers(addr, 4))
 			hires_native_read();
 		u32 result = *(u32 *)&m_fbram[addr];
 		if (LOG_LFB)
@@ -1750,7 +1750,7 @@ void voodoo_banshee_device::screen_to_screen_blit(u32 srcx, u32 srcy)
 			continue;
 		u8 const *const s = &m_fbram[srcrow];
 		u8 *const d = &m_fbram[dstrow];
-		if (m_vk && hires_in_buffers(u32(srcrow), span))
+		if (m_vk && !hires_native_fetch(u32(srcrow), span) && hires_in_buffers(u32(srcrow), span))
 			hires_native_read();
 		hires_mem_writing(u32(dstrow), span);
 		if (rop == 0xcc)

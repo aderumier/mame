@@ -268,12 +268,15 @@ struct voodoo_vk::impl : vk3d_context
 
 	// time spent waiting for the GPU, shown with -verbose
 	osd_ticks_t wait_ticks = 0;
+	osd_ticks_t tmu_wait_ticks = 0;     // of which before uploading texture memory
+	osd_ticks_t native_wait_ticks = 0;  // of which reading back for the native frame buffer
 	u32 flushes = 0;
 	u32 readbacks = 0;
 	u64 texture_bytes = 0;
 	u32 direct_frames = 0;      // of which shared_frames from textures of the display
 	u32 copied_frames = 0;
 	u32 lut_frames = 0;
+	u32 native_reads = 0;      // buffers copied back for the native frame buffer
 
 	~impl();
 
@@ -306,8 +309,10 @@ struct voodoo_vk::impl : vk3d_context
 voodoo_vk::impl::~impl()
 {
 	if (flushes)
-		osd_printf_verbose("voodoo_vk: %dx%d images, %u batches, %u read-backs, %.1f ms waiting for the GPU (%.2f ms per batch), %.1f MB of textures uploaded, %u updates shown directly (%u from textures of the display), %u copied, %u through the CLUT\n",
-				width, height, flushes, readbacks, wait_ticks * 1000.0 / osd_ticks_per_second(), wait_ticks * 1000.0 / osd_ticks_per_second() / flushes, texture_bytes / 1048576.0, direct_frames, shared_frames, copied_frames, lut_frames);
+		osd_printf_verbose("voodoo_vk: of the waits, %.1f ms before texture uploads, %.1f ms reading back for the native frame buffer\n", tmu_wait_ticks * 1000.0 / osd_ticks_per_second(), native_wait_ticks * 1000.0 / osd_ticks_per_second());
+	if (flushes)
+		osd_printf_verbose("voodoo_vk: %dx%d images, %u batches, %u read-backs, %.1f ms waiting for the GPU (%.2f ms per batch), %.1f MB of textures uploaded, %u updates shown directly (%u from textures of the display), %u copied, %u through the CLUT, %u for the native frame buffer\n",
+				width, height, flushes, readbacks, wait_ticks * 1000.0 / osd_ticks_per_second(), wait_ticks * 1000.0 / osd_ticks_per_second() / flushes, texture_bytes / 1048576.0, direct_frames, shared_frames, copied_frames, lut_frames, native_reads);
 	if (device && vkDestroyDevice)
 	{
 		vkDeviceWaitIdle(device);
@@ -1107,7 +1112,11 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 	// copy from the host mirror
 	std::vector<VkBufferCopy> tmu_regions[2];
 	if (tmu_any_dirty[0] || tmu_any_dirty[1])
+	{
+		osd_ticks_t const w0 = wait_ticks;
 		wait_all();
+		tmu_wait_ticks += wait_ticks - w0;
+	}
 	for (int i = 0; i < 2; i++)
 	{
 		if (!tmu_any_dirty[i])
@@ -1775,6 +1784,35 @@ bool voodoo_vk::read(int buffer, bitmap_rgb32 &dest, rectangle const &hclip, s32
 	}
 	return true;
 }
+
+bool voodoo_vk::read_native(int buffer, u16 *dest, u32 rowpixels, u32 rows)
+{
+	impl &s = *m;
+	if ((buffer < 0) || (buffer > 2) || !s.width || !s.clut_linear || (rowpixels != s.rowpixels) || (rows > s.rows))
+		return false;
+	osd_ticks_t const w0 = s.wait_ticks;
+	int const entry = s.current_readback(buffer);
+	s.native_wait_ticks += s.wait_ticks - w0;
+	if (entry < 0)
+		return false;
+
+	// one sample of each magnified pixel, truncated to 5-6-5 bits
+	u32 const *const image = reinterpret_cast<u32 const *>(s.readback[entry].host.mapped);
+	size_t const scale = s.scale;
+	for (u32 y = 0; y < rows; y++)
+	{
+		u32 const *const src = image + y * scale * s.width;
+		u16 *const dst = dest + size_t(y) * rowpixels;
+		for (u32 x = 0; x < rowpixels; x++)
+		{
+			u32 const pixel = src[x * scale];
+			dst[x] = u16((BIT(pixel, 19, 5) << 11) | (BIT(pixel, 10, 6) << 5) | BIT(pixel, 3, 5));
+		}
+	}
+	s.native_reads++;
+	return true;
+}
+
 
 void voodoo_vk::set_clut(u8 const *lut)
 {
