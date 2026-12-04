@@ -74,6 +74,10 @@ public:
 	// output (Silent Scope's scope) are not the 3D layout; false if none
 	bool overlay_frame(bitmap_rgb32 &dest);
 
+	// run the screen at this refresh rate instead of the one the CRTC and
+	// pixel clock give (0: theirs)
+	void set_forced_refresh(double hz) { m_forced_refresh = hz; }
+
 	// the overlay shows the desktop layout (false: another buffer, at
 	// another stride, such as the frames for a second output)
 	bool overlay_is_desktop() const
@@ -155,6 +159,7 @@ protected:
 
 
 	voodoo::banshee_io_regs m_io_regs;           // I/O registers
+	double m_forced_refresh = 0.0;               // refresh rate forced by the driver, or 0
 	voodoo::banshee_cmd_agp_regs m_cmd_agp_regs; // CMD/AGP registers
 	voodoo::banshee_vga_regs m_vga_regs;         // VGA registers
 
