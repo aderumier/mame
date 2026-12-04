@@ -54,6 +54,12 @@ u32 const s_present_vert[] = {
 u32 const s_present_frag[] = {
 #include "voodoo_vk_shaders/present.frag.spv.inc"
 };
+u32 const s_load_vert[] = {
+#include "voodoo_vk_shaders/load.vert.spv.inc"
+};
+u32 const s_load_frag[] = {
+#include "voodoo_vk_shaders/load.frag.spv.inc"
+};
 u32 const s_copy_comp[] = {
 #include "voodoo_vk_shaders/copy.comp.spv.inc"
 };
@@ -75,8 +81,14 @@ constexpr u32 KEY_RGB_WRITE = 1 << 16;
 constexpr u32 KEY_ALPHA_WRITE = 1 << 17;
 constexpr u32 KEY_LFB_COLOR = 0x80000000;
 constexpr u32 KEY_LFB_DEPTH = 0x80000001;
+constexpr u32 KEY_LOAD = 0x80000002;
 
-enum command_type : u8 { CMD_TRIANGLES, CMD_CLEAR, CMD_LFB_COLOR, CMD_LFB_DEPTH, CMD_COPY };
+// the copies of the colour buffers (0-2), then the narrow targets
+constexpr int MAIN_TARGETS = 3;
+constexpr int NARROW_TARGETS = 8;
+constexpr int TARGETS = MAIN_TARGETS + NARROW_TARGETS;
+
+enum command_type : u8 { CMD_TRIANGLES, CMD_CLEAR, CMD_LFB_COLOR, CMD_LFB_DEPTH, CMD_COPY, CMD_LOAD };
 
 struct command
 {
@@ -173,6 +185,8 @@ struct voodoo_vk::impl : vk3d_context
 	VkShaderModule tri_frag = VK_NULL_HANDLE;
 	VkShaderModule lfb_vert = VK_NULL_HANDLE;
 	VkShaderModule lfb_frag = VK_NULL_HANDLE;
+	VkShaderModule load_vert = VK_NULL_HANDLE;
+	VkShaderModule load_frag = VK_NULL_HANDLE;
 	std::unordered_map<u32, VkPipeline> pipelines;
 
 	// CLUT pass: when the DAC table is not linear, the colour buffer is drawn
@@ -193,7 +207,7 @@ struct voodoo_vk::impl : vk3d_context
 	VkDescriptorSetLayout copy_set_layout = VK_NULL_HANDLE;
 	VkPipelineLayout copy_layout = VK_NULL_HANDLE;
 	VkDescriptorPool copy_pool = VK_NULL_HANDLE;
-	VkDescriptorSet copy_sets[3]{};
+	VkDescriptorSet copy_sets[TARGETS]{};
 	VkShaderModule copy_module = VK_NULL_HANDLE;   // owned by vk3d_context
 	VkPipeline copy_pipeline = VK_NULL_HANDLE;
 	struct copy_area { u32 dest, stride, bytes, rows; };
@@ -213,10 +227,31 @@ struct voodoo_vk::impl : vk3d_context
 	u32 rows = 0;
 	int width = 0;
 	int height = 0;
-	image color[3];
+	image color[TARGETS];
 	image depth;
-	VkFramebuffer framebuffers[3]{};
-	bool color_ready[3]{};
+	VkFramebuffer framebuffers[TARGETS]{};
+	bool color_ready[TARGETS]{};
+	s32 target_width[TARGETS]{};   // image sizes (0: no image)
+	s32 target_height[TARGETS]{};
+
+	// narrow targets (render-to-texture into a narrower row width): drawn
+	// on the GPU, loaded from the memory when it changed under them, and
+	// their drawn area written back into the memory (as a copy) when the
+	// drawing moves on
+	struct narrow_state
+	{
+		u32 address = ~0U;      // byte address in the memory
+		u32 rowpixels = 0;
+		bool valid = false;     // the image holds the memory
+		bool dirty = false;     // drawn since written back
+		s32 left = 0, top = 0, right = 0, bottom = 0; // drawn area (target pixels, exclusive)
+		u64 use = 0;
+	};
+	narrow_state narrow[NARROW_TARGETS];
+	int active_narrow = -1;     // the target drawn into lately, if dirty
+	u64 narrow_uses = 0;
+	u32 narrow_loads = 0;
+	u32 narrow_resolves = 0;
 	bool depth_ready = false;
 	// read-backs: a ring of host copies of colour buffers, shown directly by
 	// the display (frame()) or copied (read()); the one shown last is kept
@@ -234,7 +269,7 @@ struct voodoo_vk::impl : vk3d_context
 	int next_readback = 0;
 	int last_readback = -1;     // entry of the last flush with a read-back
 	int shown_readback = -1;    // entry given to the display by frame()
-	u32 versions[3]{};          // bumped by every command that changes a colour buffer
+	u32 versions[TARGETS]{};    // bumped by every command that changes a colour buffer
 
 	// textures of the display the buffers shown are copied into instead
 	struct shared_copy
@@ -326,7 +361,13 @@ struct voodoo_vk::impl : vk3d_context
 	u32 fog_table(u8 const *blend, u8 const *delta);
 	void texture_block(u32 *block, int tmu, rasterizer_texture const &tex, u32 texmode, s64 const *iter);
 	void add(command const &cmd);
-	VkRect2D clip(s32 left, s32 top, s32 right, s32 bottom) const; // right/bottom exclusive
+	VkRect2D clip(int buffer, s32 left, s32 top, s32 right, s32 bottom) const; // right/bottom exclusive
+	void add_copy(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride);
+	int narrow_target(u32 address, u32 rowpixels);
+	bool create_narrow(int target);
+	void destroy_narrow(int target);
+	void leave_narrow();
+	void invalidate_narrow(u32 offset, u32 bytes, int except);
 	void begin_pass(VkCommandBuffer cmd, int buffer);
 	bool flush(int readback_index, bool wait, vk3d_share::target *shared = nullptr, s32 sx = 0, s32 sy = 0);
 	bool failed = false;
@@ -337,6 +378,8 @@ struct voodoo_vk::impl : vk3d_context
 
 voodoo_vk::impl::~impl()
 {
+	if (narrow_loads || narrow_resolves)
+		osd_printf_verbose("voodoo_vk: narrow targets drawn on the GPU: %u loads from the memory, %u write-backs\n", narrow_loads, narrow_resolves);
 	if (copies || downloads)
 		osd_printf_verbose("voodoo_vk: %u blits on the GPU, %u downloads of their memory (%.1f MB, %.1f ms waiting)\n", copies, downloads, download_bytes / 1048576.0, download_wait_ticks * 1000.0 / osd_ticks_per_second());
 	if (flushes)
@@ -514,7 +557,9 @@ bool voodoo_vk::impl::init(std::string &error)
 	tri_frag = create_module(s_tri_frag, sizeof(s_tri_frag));
 	lfb_vert = create_module(s_lfb_vert, sizeof(s_lfb_vert));
 	lfb_frag = create_module(s_lfb_frag, sizeof(s_lfb_frag));
-	if (!tri_vert || !tri_frag || !lfb_vert || !lfb_frag)
+	load_vert = create_module(s_load_vert, sizeof(s_load_vert));
+	load_frag = create_module(s_load_frag, sizeof(s_load_frag));
+	if (!tri_vert || !tri_frag || !lfb_vert || !lfb_frag || !load_vert || !load_frag)
 	{
 		error = "shader rejected";
 		return false;
@@ -582,9 +627,9 @@ bool voodoo_vk::impl::init_copy(std::string &error)
 		error = "copy pipeline layout creation failed";
 		return false;
 	}
-	VkDescriptorPoolSize pool_sizes[2]{ { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 } };
+	VkDescriptorPoolSize pool_sizes[2]{ { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TARGETS }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, TARGETS } };
 	VkDescriptorPoolCreateInfo pool_info{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pool_info.maxSets = 3;
+	pool_info.maxSets = TARGETS;
 	pool_info.poolSizeCount = 2;
 	pool_info.pPoolSizes = pool_sizes;
 	if (vkCreateDescriptorPool(device, &pool_info, nullptr, &copy_pool) != VK_SUCCESS)
@@ -592,10 +637,11 @@ bool voodoo_vk::impl::init_copy(std::string &error)
 		error = "copy descriptor pool creation failed";
 		return false;
 	}
-	VkDescriptorSetLayout const layouts[3] = { copy_set_layout, copy_set_layout, copy_set_layout };
+	VkDescriptorSetLayout layouts[TARGETS];
+	std::fill(std::begin(layouts), std::end(layouts), copy_set_layout);
 	VkDescriptorSetAllocateInfo alloc{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	alloc.descriptorPool = copy_pool;
-	alloc.descriptorSetCount = 3;
+	alloc.descriptorSetCount = TARGETS;
 	alloc.pSetLayouts = layouts;
 	if (vkAllocateDescriptorSets(device, &alloc, copy_sets) != VK_SUCCESS)
 	{
@@ -875,11 +921,11 @@ VkPipeline voodoo_vk::impl::pipeline(u32 key)
 	VkPipelineShaderStageCreateInfo stages[2]{};
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = lfb ? lfb_vert : tri_vert;
+	stages[0].module = (key == KEY_LOAD) ? load_vert : lfb ? lfb_vert : tri_vert;
 	stages[0].pName = "main";
 	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = lfb ? lfb_frag : tri_frag;
+	stages[1].module = (key == KEY_LOAD) ? load_frag : lfb ? lfb_frag : tri_frag;
 	stages[1].pName = "main";
 
 	VkPipelineVertexInputStateCreateInfo vertex_input{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
@@ -898,7 +944,7 @@ VkPipeline voodoo_vk::impl::pipeline(u32 key)
 
 	VkPipelineDepthStencilStateCreateInfo depth_state{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	VkPipelineColorBlendAttachmentState blend{};
-	if (key == KEY_LFB_COLOR)
+	if ((key == KEY_LFB_COLOR) || (key == KEY_LOAD))
 	{
 		blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
 	}
@@ -968,6 +1014,8 @@ bool voodoo_vk::impl::create_targets()
 		if (!create_image(color[i], width, height, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
 			return false;
 		color_ready[i] = false;
+		target_width[i] = width;
+		target_height[i] = height;
 	}
 	if (!create_image(depth, width, height, DEPTH_FORMAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT))
 		return false;
@@ -1049,7 +1097,11 @@ void voodoo_vk::impl::destroy_targets()
 			vkDestroyFramebuffer(device, framebuffers[i], nullptr);
 		framebuffers[i] = VK_NULL_HANDLE;
 		destroy_image(color[i]);
+		target_width[i] = target_height[i] = 0;
 	}
+	for (int i = MAIN_TARGETS; i < TARGETS; i++)
+		destroy_narrow(i);
+	active_narrow = -1;
 	destroy_image(depth);
 	if (display_framebuffer)
 		vkDestroyFramebuffer(device, display_framebuffer, nullptr);
@@ -1204,18 +1256,59 @@ void voodoo_vk::impl::texture_block(u32 *block, int tmu, rasterizer_texture cons
 }
 
 
-VkRect2D voodoo_vk::impl::clip(s32 left, s32 top, s32 right, s32 bottom) const
+VkRect2D voodoo_vk::impl::clip(int buffer, s32 left, s32 top, s32 right, s32 bottom) const
 {
-	left = std::clamp<s32>(left, 0, width);
-	right = std::clamp<s32>(right, left, width);
-	top = std::clamp<s32>(top, 0, height);
-	bottom = std::clamp<s32>(bottom, top, height);
+	s32 const w = target_width[buffer], h = target_height[buffer];
+	left = std::clamp<s32>(left, 0, w);
+	right = std::clamp<s32>(right, left, w);
+	top = std::clamp<s32>(top, 0, h);
+	bottom = std::clamp<s32>(bottom, top, h);
 	return { { left, top }, { u32(right - left), u32(bottom - top) } };
 }
 
 
 void voodoo_vk::impl::add(command const &cmd)
 {
+	// drawing into a narrow target: the one drawn before is written back
+	// first, and the memory loaded if it changed under the image
+	bool const draw = (cmd.type == CMD_TRIANGLES) || (cmd.type == CMD_CLEAR) || (cmd.type == CMD_LFB_COLOR) || (cmd.type == CMD_LFB_DEPTH);
+	if ((active_narrow >= 0) && (!draw || (cmd.buffer != active_narrow)))
+		leave_narrow();
+	if (draw && (cmd.buffer >= MAIN_TARGETS))
+	{
+		narrow_state &n = narrow[cmd.buffer - MAIN_TARGETS];
+		if (!n.valid)
+		{
+			n.valid = true;
+			command load{};
+			load.type = CMD_LOAD;
+			load.buffer = cmd.buffer;
+			load.rect = clip(cmd.buffer, 0, 0, target_width[cmd.buffer], target_height[cmd.buffer]);
+			load.first = u32(pixel_data.size() / 2);
+			load.count = 1;
+			pixel_data.push_back(n.address);
+			pixel_data.push_back(n.rowpixels * 2);
+			add(load);
+			narrow_loads++;
+		}
+		if ((cmd.type != CMD_LFB_DEPTH) && ((cmd.type != CMD_CLEAR) || cmd.clear_color) && cmd.rect.extent.width && cmd.rect.extent.height)
+		{
+			s32 const left = cmd.rect.offset.x, top = cmd.rect.offset.y;
+			s32 const right = left + s32(cmd.rect.extent.width), bottom = top + s32(cmd.rect.extent.height);
+			if (!n.dirty)
+			{
+				n.left = left; n.top = top; n.right = right; n.bottom = bottom;
+				n.dirty = true;
+			}
+			else
+			{
+				n.left = std::min(n.left, left); n.top = std::min(n.top, top);
+				n.right = std::max(n.right, right); n.bottom = std::max(n.bottom, bottom);
+			}
+		}
+		active_narrow = cmd.buffer;
+	}
+
 	if ((cmd.type != CMD_LFB_DEPTH) && (cmd.type != CMD_COPY))
 		versions[cmd.buffer]++;
 
@@ -1248,17 +1341,18 @@ void voodoo_vk::impl::begin_pass(VkCommandBuffer cmd, int buffer)
 	VkRenderPassBeginInfo pass{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
 	pass.renderPass = passes[variant];
 	pass.framebuffer = framebuffers[buffer];
-	pass.renderArea = { { 0, 0 }, { u32(width), u32(height) } };
+	s32 const w = target_width[buffer], h = target_height[buffer];
+	pass.renderArea = { { 0, 0 }, { u32(w), u32(h) } };
 	pass.clearValueCount = 2;
 	pass.pClearValues = clears;
 	vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
 	color_ready[buffer] = true;
 	depth_ready = true;
 
-	VkViewport const viewport{ 0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f };
+	VkViewport const viewport{ 0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f };
 	vkCmdSetViewport(cmd, 0, 1, &viewport);
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &set, 0, nullptr);
-	struct { float inv_width, inv_height; s32 scale, pad; } const push = { 1.0f / width, 1.0f / height, scale, 0 };
+	struct { float inv_width, inv_height; s32 scale, pad; } const push = { 1.0f / w, 1.0f / h, scale, 0 };
 	vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
 }
 
@@ -1397,8 +1491,8 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 		if (tmu[0].device.handle)
 		{
 			VkDescriptorBufferInfo ram_info{ tmu[0].device.handle, 0, VK_WHOLE_SIZE };
-			VkWriteDescriptorSet copy_writes[3];
-			for (int i = 0; i < 3; i++)
+			VkWriteDescriptorSet copy_writes[TARGETS];
+			for (int i = 0; i < TARGETS; i++)
 			{
 				copy_writes[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
 				copy_writes[i].dstSet = copy_sets[i];
@@ -1407,7 +1501,7 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 				copy_writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 				copy_writes[i].pBufferInfo = &ram_info;
 			}
-			vkUpdateDescriptorSets(device, 3, copy_writes, 0, nullptr);
+			vkUpdateDescriptorSets(device, TARGETS, copy_writes, 0, nullptr);
 		}
 		descriptors_dirty = false;
 	}
@@ -1467,12 +1561,12 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 			size_t last = first;
 			while ((last + 1 < commands.size()) && (commands[last + 1].type == CMD_COPY))
 				last++;
-			bool used[3]{};
+			bool used[TARGETS]{};
 			for (size_t i = first; i <= last; i++)
 				used[commands[i].buffer] = color_ready[commands[i].buffer];
-			VkImageMemoryBarrier barriers[3];
+			VkImageMemoryBarrier barriers[TARGETS];
 			u32 count = 0;
-			for (int i = 0; i < 3; i++)
+			for (int i = 0; i < TARGETS; i++)
 				if (used[i])
 				{
 					VkImageMemoryBarrier &barrier = barriers[count++];
@@ -1560,7 +1654,7 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 			continue;
 		}
 
-		u32 const key = (c.type == CMD_TRIANGLES) ? c.key : (c.type == CMD_LFB_COLOR) ? KEY_LFB_COLOR : KEY_LFB_DEPTH;
+		u32 const key = (c.type == CMD_TRIANGLES) ? c.key : (c.type == CMD_LFB_COLOR) ? KEY_LFB_COLOR : (c.type == CMD_LOAD) ? KEY_LOAD : KEY_LFB_DEPTH;
 		VkPipeline const p = pipeline(key);
 		if (!p || !c.rect.extent.width || !c.rect.extent.height)
 			continue;
@@ -1843,8 +1937,15 @@ void voodoo_vk::tmu_written(int tmu, u8 const *ptr, u32 bytes)
 	if (!s.tmu_ram[tmu] || (ptr < s.tmu_ram[tmu]) || (ptr + bytes > s.tmu_ram[tmu] + s.tmu_size[tmu]))
 		return;
 
-	// pages a 2D blit wrote on the GPU come back before the memory changes
+	// pages a 2D blit wrote on the GPU come back before the memory changes,
+	// and the narrow targets in it are loaded again before they are drawn
 	u32 const offset = u32(ptr - s.tmu_ram[tmu]);
+	if (tmu == 0)
+	{
+		if (s.active_narrow >= 0)
+			s.leave_narrow();
+		s.invalidate_narrow(offset, bytes, -1);
+	}
 	if ((tmu == 0) && s.gpu_page_count)
 		for (u32 page = offset >> PAGE_SHIFT; page <= ((offset + bytes - 1) >> PAGE_SHIFT); page++)
 			if (s.gpu_pages[page])
@@ -1868,6 +1969,9 @@ void voodoo_vk::tmu_reload()
 	if (s.textured_pending)
 		s.flush(-1, false);
 	s.forget_areas();
+	for (impl::narrow_state &n : s.narrow)
+		n.valid = n.dirty = false;
+	s.active_narrow = -1;
 	for (int tmu = 0; tmu < 2; tmu++)
 		if (s.tmu_ram[tmu])
 		{
@@ -1882,6 +1986,8 @@ void voodoo_vk::set_layout(u32 rowpixels, u32 rows)
 	impl &s = *m;
 	if ((rowpixels == s.rowpixels) && (rows == s.rows))
 		return;
+	if (s.active_narrow >= 0)
+		s.leave_narrow();
 	s.flush(-1, false);
 	s.wait_all();
 	s.destroy_targets();
@@ -1900,7 +2006,7 @@ void voodoo_vk::set_layout(u32 rowpixels, u32 rows)
 void voodoo_vk::triangle(int buffer, bool has_aux, poly_data const &poly, voodoo_renderer::vertex_t const *vert, triangle_state const &state)
 {
 	impl &s = *m;
-	if ((buffer < 0) || (buffer > 2) || !s.width)
+	if ((buffer < 0) || (buffer >= TARGETS) || !s.target_width[buffer])
 		return;
 
 	auto const fbzmode = poly.raster.fbzmode();
@@ -2001,8 +2107,8 @@ void voodoo_vk::triangle(int buffer, bool has_aux, poly_data const &poly, voodoo
 		cliptop = flipped;
 	}
 	cmd.rect = fbzmode.enable_clipping()
-			? s.clip(poly.clipleft, cliptop, poly.clipright, clipbottom)
-			: s.clip(0, 0, s.width, s.height);
+			? s.clip(buffer, poly.clipleft, cliptop, poly.clipright, clipbottom)
+			: s.clip(buffer, 0, 0, s.target_width[buffer], s.target_height[buffer]);
 	cmd.first = u32(s.offset_data.size());
 	cmd.count = 1;
 	s.offset_data.push_back(base);
@@ -2013,7 +2119,7 @@ void voodoo_vk::triangle(int buffer, bool has_aux, poly_data const &poly, voodoo
 void voodoo_vk::fastfill(int buffer, bool has_aux, poly_data const &poly)
 {
 	impl &s = *m;
-	if ((buffer < 0) || (buffer > 2) || !s.width)
+	if ((buffer < 0) || (buffer >= TARGETS) || !s.target_width[buffer])
 		return;
 
 	auto const fbzmode = poly.raster.fbzmode();
@@ -2034,7 +2140,7 @@ void voodoo_vk::fastfill(int buffer, bool has_aux, poly_data const &poly)
 		bottom = poly.yorigin + 1 - top;
 		top = flipped;
 	}
-	cmd.rect = s.clip(poly.clipleft, top, poly.clipright, bottom);
+	cmd.rect = s.clip(buffer, poly.clipleft, top, poly.clipright, bottom);
 	cmd.color = poly.color1;
 	cmd.depth = float(poly.zacolor & 0xffff) * (1.0f / 65536.0f);
 	s.add(cmd);
@@ -2049,7 +2155,7 @@ void voodoo_vk::write_color(int buffer, s32 x, s32 scry, u16 value)
 	command cmd{};
 	cmd.type = CMD_LFB_COLOR;
 	cmd.buffer = s8(buffer);
-	cmd.rect = s.clip(0, 0, s.width, s.height);
+	cmd.rect = s.clip(buffer, 0, 0, s.width, s.height);
 	cmd.first = u32(s.pixel_data.size() / 2);
 	cmd.count = 1;
 	s.pixel_data.push_back(u32(x) | (u32(scry) << 16));
@@ -2064,11 +2170,12 @@ void voodoo_vk::write_depth(s32 x, s32 scry, u16 value)
 	if (!s.width || (x < 0) || (scry < 0) || (x >= s32(s.rowpixels)) || (scry >= s32(s.rows)))
 		return;
 
-	// the depth image is shared: draw it through whichever colour buffer is current
+	// the depth image is shared: draw it through whichever copy of a colour
+	// buffer is current (a narrow target is narrower)
 	command cmd{};
 	cmd.type = CMD_LFB_DEPTH;
-	cmd.buffer = s.commands.empty() ? 0 : s.commands.back().buffer;
-	cmd.rect = s.clip(0, 0, s.width, s.height);
+	cmd.buffer = (s.commands.empty() || (s.commands.back().buffer >= MAIN_TARGETS) || !s.target_width[s.commands.back().buffer]) ? 0 : s.commands.back().buffer;
+	cmd.rect = s.clip(cmd.buffer, 0, 0, s.width, s.height);
 	cmd.first = u32(s.pixel_data.size() / 2);
 	cmd.count = 1;
 	s.pixel_data.push_back(u32(x) | (u32(scry) << 16));
@@ -2086,7 +2193,7 @@ void voodoo_vk::fill_rows(int buffer, u32 first, u32 count, u16 value)
 	cmd.type = CMD_CLEAR;
 	cmd.buffer = s8(buffer);
 	cmd.clear_color = true;
-	cmd.rect = s.clip(0, first * s.scale, s.width, (first + count) * s.scale);
+	cmd.rect = s.clip(buffer, 0, first * s.scale, s.width, (first + count) * s.scale);
 	cmd.color = rgbexpand<5,6,5>(value, 11, 5, 0);
 	s.add(cmd);
 }
@@ -2135,6 +2242,195 @@ bool voodoo_vk::read(int buffer, bitmap_rgb32 &dest, rectangle const &hclip, s32
 	return true;
 }
 
+//-------------------------------------------------
+//  add_copy - record a copy out of a target into
+//  the memory, merged with the previous one when
+//  it continues it; the rows it writes are only
+//  up to date on the GPU
+//-------------------------------------------------
+
+void voodoo_vk::impl::add_copy(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride)
+{
+	command *const last = commands.empty() ? nullptr : &commands.back();
+	bool merged = false;
+	if (last && (last->type == CMD_COPY) && (last->buffer == buffer) && (last->stride == stride) && (last->rect.offset.x == sx) &&
+			(last->rect.extent.width == width) && (dest == last->dest + last->rect.extent.height * stride) && !gpu_areas.empty())
+	{
+		// the next rows of the previous copy, going down or up the source
+		s32 const rows = s32(last->rect.extent.height);
+		if ((last->step == 1) && (sy == last->rect.offset.y + rows))
+		{
+			last->rect.extent.height += height;
+			gpu_areas.back().rows += height;
+			merged = true;
+		}
+		else if ((height == 1) && (sy == last->rect.offset.y - rows) && ((last->step == -1) || (rows == 1)))
+		{
+			last->step = -1;
+			last->rect.extent.height += 1;
+			gpu_areas.back().rows += 1;
+			merged = true;
+		}
+	}
+	if (!merged)
+	{
+		command cmd{};
+		cmd.type = CMD_COPY;
+		cmd.buffer = s8(buffer);
+		cmd.rect = { { sx, sy }, { width, height } };
+		cmd.dest = dest;
+		cmd.stride = stride;
+		cmd.step = 1;
+		add(cmd);
+		gpu_areas.push_back({ dest, stride, width * 2, height });
+	}
+	for (u32 row = 0; row < height; row++)
+	{
+		u32 const first = (dest + row * stride) >> PAGE_SHIFT;
+		u32 const lastpage = (dest + row * stride + width * 2 - 1) >> PAGE_SHIFT;
+		for (u32 page = first; page <= lastpage; page++)
+			if (!gpu_pages[page])
+			{
+				gpu_pages[page] = 1;
+				gpu_page_count++;
+			}
+	}
+}
+
+
+//-------------------------------------------------
+//  narrow targets
+//-------------------------------------------------
+
+bool voodoo_vk::impl::create_narrow(int target)
+{
+	narrow_state const &n = narrow[target - MAIN_TARGETS];
+	s32 const w = s32(n.rowpixels) * scale;
+	if (!create_image(color[target], w, height, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+		return false;
+	// the depth image is shared: it is larger
+	VkImageView const views[2] = { color[target].view, depth.view };
+	VkFramebufferCreateInfo info{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+	info.renderPass = passes[0];
+	info.attachmentCount = 2;
+	info.pAttachments = views;
+	info.width = w;
+	info.height = height;
+	info.layers = 1;
+	if (vkCreateFramebuffer(device, &info, nullptr, &framebuffers[target]) != VK_SUCCESS)
+		return false;
+	VkDescriptorImageInfo image_info{ present_sampler, color[target].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	write.dstSet = copy_sets[target];
+	write.dstBinding = 0;
+	write.descriptorCount = 1;
+	write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	write.pImageInfo = &image_info;
+	vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+	color_ready[target] = false;
+	target_width[target] = w;
+	target_height[target] = height;
+	return true;
+}
+
+
+void voodoo_vk::impl::destroy_narrow(int target)
+{
+	if (framebuffers[target])
+		vkDestroyFramebuffer(device, framebuffers[target], nullptr);
+	framebuffers[target] = VK_NULL_HANDLE;
+	destroy_image(color[target]);
+	target_width[target] = target_height[target] = 0;
+	narrow[target - MAIN_TARGETS] = narrow_state();
+}
+
+
+int voodoo_vk::impl::narrow_target(u32 address, u32 rowpixels)
+{
+	if (!width || !copy_pipeline || !tmu_ram[0] || !rowpixels || (rowpixels >= this->rowpixels))
+		return -1;
+	if (u64(address) + u64(rowpixels) * rows * 2 > tmu_size[0])
+		return -1;
+	int found = -1;
+	for (int i = 0; i < NARROW_TARGETS; i++)
+		if ((narrow[i].address == address) && (narrow[i].rowpixels == rowpixels) && target_width[MAIN_TARGETS + i])
+			found = MAIN_TARGETS + i;
+	if (found < 0)
+	{
+		// a free one, or the least recently used, written back first
+		int victim = 0;
+		for (int i = 0; i < NARROW_TARGETS; i++)
+		{
+			if (!target_width[MAIN_TARGETS + i])
+			{
+				victim = i;
+				break;
+			}
+			if (narrow[i].use < narrow[victim].use)
+				victim = i;
+		}
+		found = MAIN_TARGETS + victim;
+		if (target_width[found])
+		{
+			if (active_narrow == found)
+				leave_narrow();
+			flush(-1, false);
+			wait_all();
+			destroy_narrow(found);
+		}
+		narrow_state &n = narrow[victim];
+		n.address = address;
+		n.rowpixels = rowpixels;
+		if (!create_narrow(found))
+		{
+			destroy_narrow(found);
+			return -1;
+		}
+	}
+	narrow[found - MAIN_TARGETS].use = ++narrow_uses;
+	return found;
+}
+
+
+void voodoo_vk::impl::leave_narrow()
+{
+	int const target = active_narrow;
+	active_narrow = -1;
+	if (target < 0)
+		return;
+	narrow_state &n = narrow[target - MAIN_TARGETS];
+	if (!n.dirty)
+		return;
+	n.dirty = false;
+
+	// the drawn area at the native resolution, written back as a copy
+	s32 const left = n.left / scale, top = n.top / scale;
+	s32 const right = std::min<s32>((n.right + scale - 1) / scale, n.rowpixels);
+	s32 const bottom = std::min<s32>((n.bottom + scale - 1) / scale, rows);
+	if ((left >= right) || (top >= bottom))
+		return;
+	u32 const stride = n.rowpixels * 2;
+	u32 const dest = n.address + top * stride + left * 2;
+	add_copy(target, left, top, right - left, bottom - top, dest, stride);
+	narrow_resolves++;
+	invalidate_narrow(dest, (bottom - top - 1) * stride + (right - left) * 2, target);
+}
+
+
+void voodoo_vk::impl::invalidate_narrow(u32 offset, u32 bytes, int except)
+{
+	for (int i = 0; i < NARROW_TARGETS; i++)
+	{
+		narrow_state &n = narrow[i];
+		if ((MAIN_TARGETS + i == except) || (n.address == ~0U))
+			continue;
+		u64 const end = u64(n.address) + u64(n.rowpixels) * rows * 2;
+		if ((u64(offset) + bytes > n.address) && (offset < end))
+			n.valid = false;
+	}
+}
+
+
 bool voodoo_vk::copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride)
 {
 	impl &s = *m;
@@ -2145,60 +2441,29 @@ bool voodoo_vk::copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height
 	if (end > s.tmu_size[0])
 		return false;
 
-	// the pending uploads of these pages must come before the copy, which
-	// flush() does; a download of the pages would see the copy
+	// the pending uploads of these pages come before the copy (flush()); a
+	// narrow target in that memory is loaded again before it is drawn
 	s.copies++;
-	command *const last = s.commands.empty() ? nullptr : &s.commands.back();
-	if (last && (last->type == CMD_COPY) && (last->buffer == buffer) && (last->stride == stride) && (last->rect.offset.x == sx) &&
-			(last->rect.extent.width == width) && (dest == last->dest + last->rect.extent.height * stride))
-	{
-		// the next rows of the previous copy, going down or up the source
-		s32 const rows = s32(last->rect.extent.height);
-		if ((last->step == 1) && (sy == last->rect.offset.y + rows))
-		{
-			last->rect.extent.height += height;
-			s.gpu_areas.back().rows += height;
-			goto pages;
-		}
-		if ((height == 1) && (sy == last->rect.offset.y - rows) && ((last->step == -1) || (rows == 1)))
-		{
-			last->step = -1;
-			last->rect.extent.height += 1;
-			s.gpu_areas.back().rows += 1;
-			goto pages;
-		}
-	}
-	{
-		command cmd{};
-		cmd.type = CMD_COPY;
-		cmd.buffer = s8(buffer);
-		cmd.rect = { { sx, sy }, { width, height } };
-		cmd.dest = dest;
-		cmd.stride = stride;
-		cmd.step = 1;
-		s.add(cmd);
-	}
-	s.gpu_areas.push_back({ dest, stride, width * 2, height });
-pages:
-	for (u32 row = 0; row < height; row++)
-	{
-		u32 const first = (dest + row * stride) >> PAGE_SHIFT;
-		u32 const last = (dest + row * stride + width * 2 - 1) >> PAGE_SHIFT;
-		for (u32 page = first; page <= last; page++)
-			if (!s.gpu_pages[page])
-			{
-				s.gpu_pages[page] = 1;
-				s.gpu_page_count++;
-			}
-	}
+	s.add_copy(buffer, sx, sy, width, height, dest, stride);
+	s.invalidate_narrow(dest, u32(end - dest), -1);
 	return true;
+}
+
+
+int voodoo_vk::narrow_target(u32 address, u32 rowpixels)
+{
+	return m->narrow_target(address, rowpixels);
 }
 
 
 void voodoo_vk::fetch_memory(u32 offset, u32 bytes)
 {
 	impl &s = *m;
-	if (!s.gpu_page_count || !bytes || !s.tmu_ram[0] || (offset >= s.tmu_size[0]))
+	if (!bytes || !s.tmu_ram[0] || (offset >= s.tmu_size[0]))
+		return;
+	if (s.active_narrow >= 0)
+		s.leave_narrow();
+	if (!s.gpu_page_count)
 		return;
 	u32 const last = std::min<u32>(offset + bytes - 1, s.tmu_size[0] - 1) >> PAGE_SHIFT;
 	for (u32 page = offset >> PAGE_SHIFT; page <= last; page++)
@@ -2212,7 +2477,7 @@ void voodoo_vk::fetch_memory(u32 offset, u32 bytes)
 
 bool voodoo_vk::memory_on_gpu() const
 {
-	return m->gpu_page_count != 0;
+	return (m->gpu_page_count != 0) || (m->active_narrow >= 0);
 }
 
 

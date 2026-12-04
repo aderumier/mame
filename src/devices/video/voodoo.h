@@ -728,6 +728,7 @@ protected:
 	u32 m_native_fetches = 0;                // statistics: copies read back into the native memory instead
 	struct native_target { u32 offset, bytes; u64 frame; };
 	native_target m_native_targets[8] = { };  // narrow targets drawn natively lately (blits into them stay native)
+	int m_hires_target = -1;                 // GPU buffer of a narrow target being drawn, or -1
 	bool m_hires_overlaid = false;           // the driver draws over the high-resolution frame
 
 	// the high-resolution output was shown lately (a Voodoo that is not
@@ -737,6 +738,10 @@ protected:
 	// only the GPU draws: the native rasterizer is skipped while the CPU
 	// does not read the frame buffer back
 	bool gpu_only() const { return m_vk && (screen().frame_number() > m_native_until); }
+
+	// Banshee and later with Vulkan: a narrow target is drawn on the GPU
+	// only, as a GPU buffer of its own (-1 to draw it natively)
+	int hires_narrow_target(voodoo::poly_data const &poly);
 	size_t m_hires_guard = 0;                // pixels before the copy of address 0
 	size_t m_hires_size = 0;                 // pixels allocated
 	std::unique_ptr<u16[]> m_hires_fb;       // the copy

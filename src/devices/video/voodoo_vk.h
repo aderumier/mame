@@ -99,6 +99,12 @@ public:
 	// fetch_memory() (or tmu_written(), which calls it); false if it cannot
 	bool copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride);
 
+	// a narrow target (render to texture at a narrower row width than the
+	// layout) at this byte address: a buffer number for triangle() and
+	// fastfill(), drawn on the GPU only (its drawn area is written back into
+	// the GPU's copy of the memory when the drawing moves on), or -1
+	int narrow_target(u32 address, u32 rowpixels);
+
 	// the emulated memory of TMU 0 is about to be read natively: copy back
 	// what the GPU blitted into that range
 	void fetch_memory(u32 offset, u32 bytes);

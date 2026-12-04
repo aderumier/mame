@@ -2490,6 +2490,16 @@ u32 voodoo_1_device::reg_fastfill_w(u32 chipmask, u32 regnum, u32 data)
 		if (m_renderer->object_data().count() >= 4096)
 			recycle_renderer();
 	}
+	else if (int const target = (hires && m_vk && hires_offscreen()) ? hires_narrow_target(poly) : -1; target >= 0)
+	{
+		auto const fbzmode = poly.raster.fbzmode();
+		pixels = (fbzmode.rgb_buffer_mask() || fbzmode.aux_buffer_mask()) ? std::max((poly.clipright - poly.clipleft) * (poly.clipbottom - poly.cliptop), 0) : 0;
+		m_hires_target = target;
+		hires_fastfill(poly);
+		m_hires_target = -1;
+		if (m_renderer->object_data().count() >= 4096)
+			recycle_renderer();
+	}
 	else
 	{
 		if (m_vk && m_vk->memory_on_gpu())
@@ -3287,6 +3297,18 @@ s32 voodoo_1_device::triangle()
 		if (m_renderer->object_data().count() >= 4096)
 			recycle_renderer();
 	}
+	else if (int const target = (hires && m_vk && hires_offscreen()) ? hires_narrow_target(poly) : -1; target >= 0)
+	{
+		// a narrow target: on the GPU only as well
+		pixels = estimated_pixels(poly, vert);
+		m_lfb_stats.pixels_in += pixels;
+		m_lfb_stats.pixels_out += pixels;
+		m_hires_target = target;
+		hires_triangle(poly, vert);
+		m_hires_target = -1;
+		if (m_renderer->object_data().count() >= 4096)
+			recycle_renderer();
+	}
 	else
 	{
 		if (m_vk && m_vk->memory_on_gpu())
@@ -3462,7 +3484,7 @@ void voodoo_1_device::hires_triangle(poly_data const &poly, voodoo_renderer::ver
 		voodoo_vk::triangle_state const state = {
 				m_reg.read(voodoo_regs::reg_chromaRange), m_renderer->tmu_config(),
 				m_renderer->fogblend(), m_renderer->fogdelta(), m_renderer->fogdelta_mask(), m_renderer->bilinear_mask() };
-		m_vk->triangle(buffer_index(poly.destbase), poly.depthbase != nullptr, hpoly, hvert, state);
+		m_vk->triangle((m_hires_target >= 0) ? m_hires_target : buffer_index(poly.destbase), poly.depthbase != nullptr, hpoly, hvert, state);
 		return;
 	}
 
@@ -3528,7 +3550,7 @@ void voodoo_1_device::hires_fastfill(poly_data const &poly)
 	hpoly.clipbottom = poly.clipbottom * scale;
 	if (m_vk)
 	{
-		m_vk->fastfill(buffer_index(poly.destbase), poly.depthbase != nullptr, hpoly);
+		m_vk->fastfill((m_hires_target >= 0) ? m_hires_target : buffer_index(poly.destbase), poly.depthbase != nullptr, hpoly);
 		return;
 	}
 
@@ -3968,6 +3990,20 @@ void voodoo_1_device::hires_native_draw(poly_data const &poly)
 		}
 		m_vk->fetch_memory(first, last - first + (tex->wmask() + 1) * (tex->hmask() + 1) * 2);
 	}
+}
+
+
+//-------------------------------------------------
+//  hires_narrow_target - the GPU buffer of the
+//  narrow target a triangle or fast fill draws
+//  into (Banshee and later), or -1
+//-------------------------------------------------
+
+int voodoo_1_device::hires_narrow_target(poly_data const &poly)
+{
+	if (!m_hires_shared)
+		return -1;
+	return m_vk->narrow_target(u32(reinterpret_cast<u8 const *>(poly.destbase) - m_fbram), m_renderer->rowpixels());
 }
 
 
