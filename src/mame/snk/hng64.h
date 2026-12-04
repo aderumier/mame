@@ -241,8 +241,6 @@ public:
 	std::unique_ptr<hires3d_output> m_hires;
 	bitmap_rgb32 m_below;
 	bitmap_rgb32 m_hires_bottom;    // on the GPU: the layers under the 3D
-	bitmap_ind8 m_wide_priority;    // -widescreen_bg: for the tilemaps drawn on the sides
-	bitmap_ind8 *m_tilemap_priority = nullptr;  // instead of the screen's
 	bool m_wide_under_stretched = false;        // -widescreen_bg: they do not go on past the edges
 	void blit_3d(bitmap_rgb32 &bitmap, const rectangle &cliprect, int scale);
 	required_device<palette_device> m_palette;
@@ -335,6 +333,7 @@ private:
 	//u32 *q2 = nullptr;
 
 	bitmap_ind16 m_sprite_bitmap;
+	std::vector<u8> m_sprite_line_priorities;   // bit n: sprite pixels of priority n << 12 on the line
 	bitmap_ind16 m_sprite_zbuffer;
 
 	u8 m_irq_pos_half;
@@ -348,10 +347,26 @@ private:
 		tilemap_t *m_tilemap_16x16_alt = nullptr;
 	};
 
-	hng64_tilemap m_tilemap[4]{};
-
-	u32 m_old_animmask = 0U;
-	u32 m_old_animbits = 0U;
+	// Tile animation replaces the low bits of the tile numbers of the animated
+	// tiles (mask, then bits) on all layers. The games switch between a few
+	// states every few frames (sams64 fights: four, every other frame), so the
+	// tilemaps of each layer exist for four states, kept up to date; a state that
+	// is in none takes the slot used the longest time ago.
+	static constexpr int ANIM_SLOTS = 4;
+	struct anim_state
+	{
+		u32 mask = ~u32(0);
+		u32 bits = 0;
+		bool valid = false;
+		u64 used = 0;
+		bool operator==(const anim_state &that) const { return valid && that.valid && (mask == that.mask) && (bits == that.bits); }
+	};
+	hng64_tilemap m_tilemap_slots[ANIM_SLOTS][4]{};
+	anim_state m_anim_slot[ANIM_SLOTS];
+	int m_anim_active = 0;
+	u64 m_anim_uses = 0;
+	template <int Slot> void create_tilemaps();
+	void update_tile_animation();
 	u16 m_old_tileflags[4]{};
 
 	// 3d State
@@ -500,7 +515,7 @@ private:
 	void init_reorder_gfx();
 
 	void set_irq(u32 irq_vector);
-	template <u8 Which, u8 Size> TILE_GET_INFO_MEMBER(get_tile_info);
+	template <u8 Which, u8 Size, int Slot> TILE_GET_INFO_MEMBER(get_tile_info);
 	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 	void screen_vblank(int state);
 	TIMER_DEVICE_CALLBACK_MEMBER(hng64_irq);
@@ -514,7 +529,25 @@ private:
 
 	int get_blend_mode(int tm);
 
+	tilemap_t *layer_tilemap(int tm);
+	void update_layer_tilemaps();
+	void free_layer_queue();
 	void draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int tm, int flags, int line);
+	void draw_layer_lines(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int top, int bottom, bool over_3d);
+	void draw_layers(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, bool over_3d);
+
+	// bands of lines of the 2D layers drawn on the work queue
+	struct layer_band
+	{
+		hng64_state *state;
+		screen_device *screen;
+		bitmap_rgb32 *bitmap;
+		const rectangle *cliprect;
+		int top, bottom;
+		bool over_3d;
+	};
+	osd_work_queue *m_layer_queue = nullptr;
+	layer_band m_layer_bands[8];
 
 	void tilemap_draw_roz_core_line(
 			screen_device &screen, bitmap_rgb32 &destbitmap, const rectangle &cliprect, tilemap_t *tmap,
