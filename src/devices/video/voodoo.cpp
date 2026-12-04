@@ -1080,7 +1080,7 @@ void voodoo_1_device::device_stop()
 {
 	m_renderer->wait("device_stop");
 	if (m_vk)
-		osd_printf_verbose("%s: native rasterizer restarted %u times by frame buffer reads, last until frame %u\n", tag(), m_native_restarts, u32(m_native_until));
+		osd_printf_verbose("%s: native rasterizer restarted %u times by frame buffer reads, last until frame %u; %u buffers read back from the GPU instead\n", tag(), m_native_restarts, u32(m_native_until), m_native_fetches);
 }
 
 
@@ -1620,8 +1620,10 @@ u32 voodoo_1_device::internal_lfb_r(offs_t offset)
 		m_stats.m_lfb_reads++;
 
 	// the native frame buffer must be drawn for a while (the reads of what
-	// the CPU wrote are right anyway: it always writes the native buffer)
-	hires_native_read();
+	// the CPU wrote are right anyway: it always writes the native buffer);
+	// Banshee and later read back the copy the GPU drew (below)
+	if (!m_hires_shared)
+		hires_native_read();
 
 	// linear frame buffer reads are inherently 16-bit; convert offset to an pixel index
 	offset <<= 1;
@@ -1649,6 +1651,8 @@ u32 voodoo_1_device::internal_lfb_r(offs_t offset)
 		logerror("internal_lfb_r: Buffer offset out of bounds x=%i y=%i offset=%08X bufoffs=%08X\n", x, y, offset, u32(buffer - lfb_buffer_indirect(lfbmode.read_buffer_select())));
 		return 0xffffffff;
 	}
+	if (m_hires_shared && m_vk && !hires_native_fetch(u32(reinterpret_cast<u8 const *>(buffer) - m_fbram), 4))
+		hires_native_read();
 
 	// wait for any outstanding work to finish before reading
 	m_renderer->wait("internal_lfb_r");
@@ -2474,6 +2478,7 @@ u32 voodoo_1_device::reg_fastfill_w(u32 chipmask, u32 regnum, u32 data)
 		// swaps the columns too, and a tile whose left is past its right is empty
 		pixels = (fbzmode.rgb_buffer_mask() || fbzmode.aux_buffer_mask()) ? std::max((poly.clipright - poly.clipleft) * (poly.clipbottom - poly.cliptop), 0) : 0;
 		hires_fastfill(poly);
+		hires_gpu_drew(poly);
 		if (m_renderer->object_data().count() >= 4096)
 			recycle_renderer();
 	}
@@ -3268,6 +3273,7 @@ s32 voodoo_1_device::triangle()
 		m_lfb_stats.pixels_in += pixels;
 		m_lfb_stats.pixels_out += pixels;
 		hires_triangle(poly, vert);
+		hires_gpu_drew(poly);
 		if (m_renderer->object_data().count() >= 4096)
 			recycle_renderer();
 	}
@@ -3316,6 +3322,7 @@ int voodoo_1_device::buffer_index(u16 const *buffer)
 				if ((i != shown) && ((slot < 0) || (m_hires_slot_use[i] < m_hires_slot_use[slot])))
 					slot = i;
 			m_hires_slot[slot] = offset;
+			m_native_stale &= ~(1 << slot);
 		}
 		m_hires_slot_use[slot] = ++m_hires_uses;
 		return slot;
@@ -3759,6 +3766,7 @@ void voodoo_1_device::hires_layout()
 	m_hires_rows = rows;
 	for (int i = 0; i < 3; i++)
 		m_hires_slot[i] = ~0U;
+	m_native_stale = 0;
 	if (m_vk)
 		m_vk->set_layout(rowpixels, rows);
 	else
@@ -3843,6 +3851,65 @@ void voodoo_1_device::hires_native_read()
 			m_native_restarts++;
 		m_native_until = screen().frame_number() + 120;
 	}
+}
+
+
+//-------------------------------------------------
+//  hires_gpu_drew - only the GPU drew a triangle
+//  or fast fill: the native memory of its buffers
+//  is stale (Banshee and later)
+//-------------------------------------------------
+
+void voodoo_1_device::hires_gpu_drew(poly_data const &poly)
+{
+	if (!m_hires_shared)
+		return;
+	int const slot = hires_find_slot(u32(reinterpret_cast<u8 const *>(poly.destbase) - m_fbram));
+	if (slot >= 0)
+		m_native_stale |= 1 << slot;
+	if (poly.depthbase != nullptr)
+		m_native_stale |= 1 << 3;
+}
+
+
+//-------------------------------------------------
+//  hires_native_fetch - the native side reads a
+//  range of the shared memory: copy the buffers
+//  in it that only the GPU drew back from the GPU
+//  (Banshee and later), rather than drawing them
+//  natively for a while; false when it cannot
+//  (the depth buffer, another layout)
+//-------------------------------------------------
+
+bool voodoo_1_device::hires_native_fetch(u32 byteoffs, u32 bytes)
+{
+	if (!m_vk || !m_hires_shared)
+		return false;
+	if (!m_native_stale)
+		return true;
+	u32 const rowpixels = m_hires_rowpixels;
+	u32 const rows = m_hires_rows;
+	u32 const size = rowpixels * rows * 2;
+	auto const overlaps = [byteoffs, bytes, size] (u32 base) { return (base != ~0U) && (byteoffs + bytes > base) && (byteoffs < base + size); };
+	if (BIT(m_native_stale, 3) && overlaps(m_auxoffs))
+		return false;
+	for (int i = 0; i < 3; i++)
+	{
+		u32 const base = m_hires_slot[i];
+		if (!BIT(m_native_stale, i) || !overlaps(base))
+			continue;
+		if ((size == 0) || (base + size > m_fbmask + 1))
+			return false;
+
+		// the GPU's copy of the texture memory follows (as for any write)
+		m_renderer->wait("hires_native_fetch");
+		m_vk->tmu_written(0, m_fbram + base, size);
+		if (!m_vk->read_native(i, reinterpret_cast<u16 *>(m_fbram + base), rowpixels, rows))
+			return false;
+		m_native_stale &= ~(1 << i);
+		m_native_fetches++;
+	}
+	return true;
 }
 
 

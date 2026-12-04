@@ -93,6 +93,12 @@ public:
 	// 256 red, green and blue values, or is nullptr
 	bool read(int buffer, bitmap_rgb32 &dest, rectangle const &hclip, s32 xoffs, s32 yoffs, u8 const *lut);
 
+	// draw what is pending and copy a buffer back at the native resolution,
+	// as RGB565 (rowpixels by rows, the layout of set_layout); for the
+	// native frame buffer when only the GPU drew it; false if it cannot
+	// (no such buffer, another layout, a CLUT applied before reading back)
+	bool read_native(int buffer, u16 *dest, u32 rowpixels, u32 rows);
+
 	// same without copying: a bitmap over the read-back memory, in the
 	// coordinates of read(), covering area; it stays intact until two other
 	// images have been read back; nullptr if area is not inside the image;
