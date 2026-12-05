@@ -93,7 +93,7 @@ constexpr int MAIN_TARGETS = 3;
 constexpr int NARROW_TARGETS = 8;
 constexpr int TARGETS = MAIN_TARGETS + NARROW_TARGETS;
 
-enum command_type : u8 { CMD_TRIANGLES, CMD_CLEAR, CMD_LFB_COLOR, CMD_LFB_DEPTH, CMD_COPY, CMD_LOAD };
+enum command_type : u8 { CMD_TRIANGLES, CMD_CLEAR, CMD_LFB_COLOR, CMD_LFB_DEPTH, CMD_COPY, CMD_LOAD, CMD_MOVE };
 
 struct command
 {
@@ -110,6 +110,7 @@ struct command
 	u32 dest;           // copy: byte address of the first destination pixel
 	u32 stride;         // copy: destination row stride in bytes
 	s32 step;           // copy: source row of destination row y is rect.offset.y + y * step
+	s32 to_x, to_y;     // move: destination corner (native pixels)
 };
 
 inline u32 float_bits(float value)
@@ -204,6 +205,7 @@ struct voodoo_vk::impl : vk3d_context
 	VkSampler present_sampler = VK_NULL_HANDLE;
 	VkPipeline present_pipeline = VK_NULL_HANDLE;
 	image display;
+	image move_scratch; // a move within a colour buffer goes through it
 	VkFramebuffer display_framebuffer = VK_NULL_HANDLE;
 
 	// 2D blits out of a colour buffer into the texture memory (copy.comp);
@@ -221,6 +223,7 @@ struct voodoo_vk::impl : vk3d_context
 	u32 gpu_page_count = 0;
 	buffer download;            // host copy of the pages downloaded
 	u32 copies = 0;
+	u32 moves = 0;              // blits within a colour buffer
 	u32 downloads = 0;
 	osd_ticks_t download_wait_ticks = 0;
 	u64 download_bytes = 0;
@@ -386,7 +389,7 @@ voodoo_vk::impl::~impl()
 	if (narrow_loads || narrow_resolves)
 		osd_printf_verbose("voodoo_vk: narrow targets drawn on the GPU: %u loads from the memory, %u write-backs\n", narrow_loads, narrow_resolves);
 	if (copies || downloads)
-		osd_printf_verbose("voodoo_vk: %u blits on the GPU, %u downloads of their memory (%.1f MB, %.1f ms waiting)\n", copies, downloads, download_bytes / 1048576.0, download_wait_ticks * 1000.0 / osd_ticks_per_second());
+		osd_printf_verbose("voodoo_vk: %u blits on the GPU (%u within a buffer), %u downloads of their memory (%.1f MB, %.1f ms waiting)\n", copies + moves, moves, downloads, download_bytes / 1048576.0, download_wait_ticks * 1000.0 / osd_ticks_per_second());
 	if (flushes)
 		osd_printf_verbose("voodoo_vk: of the waits, %.1f ms before texture uploads, %.1f ms reading back for the native frame buffer\n", tmu_wait_ticks * 1000.0 / osd_ticks_per_second(), native_wait_ticks * 1000.0 / osd_ticks_per_second());
 	if (flushes)
@@ -1016,7 +1019,7 @@ bool voodoo_vk::impl::create_targets()
 {
 	for (int i = 0; i < 3; i++)
 	{
-		if (!create_image(color[i], width, height, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+		if (!create_image(color[i], width, height, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
 			return false;
 		color_ready[i] = false;
 		target_width[i] = width;
@@ -1038,6 +1041,8 @@ bool voodoo_vk::impl::create_targets()
 		if (vkCreateFramebuffer(device, &info, nullptr, &framebuffers[i]) != VK_SUCCESS)
 			return false;
 	}
+	if (!create_image(move_scratch, width, height, COLOR_FORMAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+		return false;
 	// the CLUT pass reads a colour buffer and writes the display image
 	if (!create_image(display, width, height, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
 		return false;
@@ -1112,6 +1117,7 @@ void voodoo_vk::impl::destroy_targets()
 		vkDestroyFramebuffer(device, display_framebuffer, nullptr);
 	display_framebuffer = VK_NULL_HANDLE;
 	destroy_image(display);
+	destroy_image(move_scratch);
 	for (readback_entry &entry : readback)
 	{
 		destroy_buffer(entry.host);
@@ -1318,7 +1324,7 @@ void voodoo_vk::impl::add(command const &cmd)
 		versions[cmd.buffer]++;
 
 	// extend the previous command when nothing changes in between
-	if (!commands.empty() && (cmd.type != CMD_CLEAR) && (cmd.type != CMD_COPY))
+	if (!commands.empty() && (cmd.type != CMD_CLEAR) && (cmd.type != CMD_COPY) && (cmd.type != CMD_MOVE))
 	{
 		command &last = commands.back();
 		if ((last.type == cmd.type) && (last.buffer == cmd.buffer) && (last.key == cmd.key) &&
@@ -1627,6 +1633,66 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 					0, 1, &written, 0, nullptr, count, barriers);
 			skip_until = last;
 			skipping = last > first;
+			continue;
+		}
+		if (c.type == CMD_MOVE)
+		{
+			// outside the render pass, through the scratch image (the regions
+			// of a copy within one image must not overlap)
+			if (current >= 0)
+				vkCmdEndRenderPass(cmd);
+			current = -1;
+			bound = ~0U;
+			if (!color_ready[c.buffer])
+			{
+				begin_pass(cmd, c.buffer);
+				vkCmdEndRenderPass(cmd);
+			}
+			u32 const w = c.rect.extent.width * scale, h = c.rect.extent.height * scale;
+			VkImageMemoryBarrier barriers[2]{};
+			for (VkImageMemoryBarrier &b : barriers)
+			{
+				b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			}
+			barriers[0].image = color[c.buffer].handle;
+			barriers[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			barriers[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			barriers[1].image = move_scratch.handle;
+			barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
+			VkImageCopy region{};
+			region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			region.dstSubresource = region.srcSubresource;
+			region.srcOffset = { c.rect.offset.x * scale, c.rect.offset.y * scale, 0 };
+			region.extent = { w, h, 1 };
+			vkCmdCopyImage(cmd, color[c.buffer].handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, move_scratch.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+			barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
+			region.srcOffset = { 0, 0, 0 };
+			region.dstOffset = { c.to_x * scale, c.to_y * scale, 0 };
+			vkCmdCopyImage(cmd, move_scratch.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color[c.buffer].handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+			barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barriers[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+			barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			barriers[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					0, 0, nullptr, 0, nullptr, 1, barriers);
 			continue;
 		}
 		if (c.buffer != current)
@@ -2451,6 +2517,43 @@ bool voodoo_vk::copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height
 	s.copies++;
 	s.add_copy(buffer, sx, sy, width, height, dest, stride);
 	s.invalidate_narrow(dest, u32(end - dest), -1);
+	return true;
+}
+
+
+bool voodoo_vk::move_within(int buffer, s32 sx, s32 sy, u32 width, u32 height, s32 dx, s32 dy)
+{
+	impl &s = *m;
+	if ((buffer < 0) || (buffer > 2) || !s.width || !width || !height || (sx < 0) || (sy < 0) || (dx < 0) || (dy < 0) ||
+			(sx + width > s.rowpixels) || (sy + height > s.rows) || (dx + width > s.rowpixels) || (dy + height > s.rows))
+		return false;
+
+	// strips moved by the same offset that continue the previous move (a
+	// shift of rows: no strip reads what another wrote) are one move
+	if (!s.commands.empty())
+	{
+		command &last = s.commands.back();
+		if ((last.type == CMD_MOVE) && (last.buffer == buffer) && (sy == dy) && (last.rect.offset.y == last.to_y) &&
+				(last.rect.offset.x == sx) && (last.to_x == dx) && (last.rect.extent.width == width))
+		{
+			s32 const top = last.rect.offset.y, bottom = top + s32(last.rect.extent.height);
+			if ((sy == bottom) || (sy + s32(height) == top))
+			{
+				last.rect.offset.y = last.to_y = std::min(top, sy);
+				last.rect.extent.height += height;
+				s.versions[buffer]++;
+				return true;
+			}
+		}
+	}
+	command cmd{};
+	cmd.type = CMD_MOVE;
+	cmd.buffer = s8(buffer);
+	cmd.rect = { { sx, sy }, { width, height } };
+	cmd.to_x = dx;
+	cmd.to_y = dy;
+	s.add(cmd);
+	s.moves++;
 	return true;
 }
 

@@ -99,6 +99,11 @@ public:
 	// fetch_memory() (or tmu_written(), which calls it); false if it cannot
 	bool copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride);
 
+	// 2D blit of a rectangle of a colour buffer (native pixels) to (dx, dy)
+	// in the same buffer, on the GPU; the rectangles may overlap; false if it
+	// cannot
+	bool move_within(int buffer, s32 sx, s32 sy, u32 width, u32 height, s32 dx, s32 dy);
+
 	// a narrow target (render to texture at a narrower row width than the
 	// layout) at this byte address: a buffer number for triangle() and
 	// fastfill(), drawn on the GPU only (its drawn area is written back into
