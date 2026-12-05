@@ -695,9 +695,9 @@ p911_body_sensor_device::p911_body_sensor_device(const machine_config &mconfig, 
 
 static INPUT_PORTS_START( p911_body_sensor )
 	PORT_START("BODY")
-	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_JOYSTICK_LEFT ) PORT_NAME("Body Lean Left") PORT_CODE(KEYCODE_LEFT) PORT_CODE(JOYCODE_X_LEFT_SWITCH)
-	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICK_RIGHT ) PORT_NAME("Body Lean Right") PORT_CODE(KEYCODE_RIGHT) PORT_CODE(JOYCODE_X_RIGHT_SWITCH)
-	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICK_DOWN ) PORT_NAME("Body Duck") PORT_CODE(KEYCODE_DOWN) PORT_CODE(JOYCODE_Y_DOWN_SWITCH)
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Body Lean Left") PORT_CODE(KEYCODE_LEFT) PORT_CODE(KEYCODE_C) PORT_CODE(JOYCODE_X_LEFT_SWITCH)
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Body Lean Right") PORT_CODE(KEYCODE_RIGHT) PORT_CODE(KEYCODE_V) PORT_CODE(JOYCODE_X_RIGHT_SWITCH)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Body Duck") PORT_CODE(KEYCODE_DOWN) PORT_CODE(JOYCODE_Y_DOWN_SWITCH)
 INPUT_PORTS_END
 
 ioport_constructor p911_body_sensor_device::device_input_ports() const
@@ -1004,8 +1004,8 @@ public:
 	void viper_ppp(machine_config &config) ATTR_COLD;
 	void viper_omz(machine_config &config) ATTR_COLD;
 	void viper_fullbody(machine_config &config) ATTR_COLD;
-	void viper_fbdongle(machine_config &config) ATTR_COLD;
 	template <u8 Region> void viper_p911(machine_config &config) ATTR_COLD;
+	template <u8 Region> void viper_p9112(machine_config &config) ATTR_COLD;
 
 	void init_viper() ATTR_COLD;
 	void init_vipercf() ATTR_COLD;
@@ -2581,6 +2581,11 @@ INPUT_PORTS_START( p9112 )
 	PORT_INCLUDE( p911 )
 
 	PORT_MODIFY("IN2")
+	// off, the game takes the body position from buttons instead of the
+	// body sensor (and its boot check fails with SENSOR BAD (-1))
+	PORT_DIPNAME( 0x08, 0x08, "Body Sensor / Memory Card Check" ) PORT_DIPLOCATION("SW:1")
+	PORT_DIPSETTING( 0x08, DEF_STR( On ) )
+	PORT_DIPSETTING( 0x00, DEF_STR( Off ) )
 	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_CUSTOM ) PORT_READ_LINE_MEMBER(FUNC(viper_state::ds2430_combined_r))
 INPUT_PORTS_END
 
@@ -2919,6 +2924,7 @@ void viper_state::machine_start()
 		{ "sscopex",  0x000b1eb8, 0x881f000b, 200 }, // lbz/extsb./beq flag poll
 		{ "sscopefh", 0x010ada08, 0x2c030000, 200 }, // bl status / cmpi / beq poll
 		{ "p911",     0x0000f14c, 0x48000000, 200 }, // b . waiting for an interrupt
+		{ "p9112",    0x0100edf8, 0x48000000, 200 }, // b . waiting for an interrupt
 	};
 	for (const auto &l : idle_loops)
 		if (!strcmp(system().name, l.name) || !strcmp(system().parent, l.name))
@@ -3062,12 +3068,6 @@ void viper_state::viper_fullbody(machine_config &config)
 	DMADAC(config.replace(), "dacr").add_route(ALL_OUTPUTS, "speaker", 1.0, 1);
 }
 
-void viper_state::viper_fbdongle(machine_config &config)
-{
-	viper_fullbody(config);
-	DS2430A(config, m_ds2430_ext);
-}
-
 template <u8 Region>
 void viper_state::viper_p911(machine_config &config)
 {
@@ -3088,6 +3088,14 @@ void viper_state::viper_p911(machine_config &config)
 	chan1.out_tx_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rxd_w));
 	m_p911_body->txd_handler().set(chan1, FUNC(ns16550_device::rx_w));
 	chan1.out_rts_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rts_w));
+}
+
+// the sequel keeps the boards and adds the security dongle
+template <u8 Region>
+void viper_state::viper_p9112(machine_config &config)
+{
+	viper_p911<Region>(config);
+	DS2430A(config, m_ds2430_ext);
 }
 
 void viper_state::omz3d_map(address_map &map)
@@ -3740,7 +3748,7 @@ GAME(2000, p911kc,    p911,      viper_p911<4>,     p911,       viper_state, ini
 GAME(2000, p911ud,    p911,      viper_p911<1>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 911 (ver UAD)", MACHINE_NOT_WORKING)
 GAME(2000, p911ed,    p911,      viper_p911<2>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 24/7 (ver EAD)", MACHINE_NOT_WORKING)
 GAME(2000, p911j,     p911,      viper_p911<0>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver JAE)", MACHINE_NOT_WORKING)
-GAME(2001, p9112,     kviper,    viper_fbdongle,     p9112,      viper_state, init_vipercf,  ROT90, "Konami", "Police 911 2 (VER. UAA:B)", MACHINE_NOT_WORKING)
+GAME(2001, p9112,     kviper,    viper_p9112<1>,     p9112,      viper_state, init_vipercf,  ROT90, "Konami", "Police 911 2 (VER. UAA:B)", MACHINE_NOT_WORKING)
 GAME(2001, sscopex,   kviper,    viper,     sscopex,    viper_subscreen_state, init_vipercf,  ROT0,  "Konami", "Silent Scope EX (ver EAC 1.20)", MACHINE_NOT_WORKING)
 GAME(2001, sscopexu,  sscopex,   viper,     sscopex,    viper_subscreen_state, init_vipercf,  ROT0,  "Konami", "Silent Scope EX (ver UAC 1.20)", MACHINE_NOT_WORKING)
 GAME(2001, sogeki,    sscopex,   viper,     sogeki,     viper_subscreen_state, init_vipercf,  ROT0,  "Konami", "Sogeki (ver JRB 1.01)", MACHINE_NOT_WORKING)
