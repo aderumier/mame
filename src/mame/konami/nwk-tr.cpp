@@ -360,11 +360,7 @@ uint32_t nwktr_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap,
 	// with -hires3d, the pixels the 2D layer changes are magnified over the 3D
 	hires3d_output *const hires = m_voodoo[board]->hires();
 	if (hires)
-	{
-		if ((m_below.width() != bitmap.width()) || (m_below.height() != bitmap.height()))
-			m_below.allocate(bitmap.width(), bitmap.height());
-		copybitmap(m_below, bitmap, 0, 0, 0, 0, cliprect);
-	}
+		hires->mark_below(bitmap, m_below, cliprect);
 	// K001604 on slave board doesn't seem to output anything. Bug or intended?
 	// (m_widescreen only exists with anamorphic -widescreen)
 	if (m_widescreen)

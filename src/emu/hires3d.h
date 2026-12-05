@@ -209,6 +209,12 @@ public:
 	void upscale_2d(const bitmap_ind16 &source, bitmap_ind16 &dest, const rectangle &cliprect, u16 transparent_pen) const;
 	void upscale_2d(const bitmap_rgb32 &source, bitmap_rgb32 &dest, const rectangle &cliprect) const;
 
+	// before drawing 2D layers over the native 3D: clear the alpha of its
+	// pixels and copy it into below, so that magnify_changes() sees every
+	// pixel the layers draw (their pens are opaque), even when the native 3D
+	// is not drawn (black) or has the same colour
+	void mark_below(bitmap_rgb32 &native, bitmap_rgb32 &below, const rectangle &cliprect) const;
+
 	// magnify into the frame bitmap the pixels of after that differ from
 	// before (both native), such as the 2D layers drawn over the 3D
 	void magnify_changes(const bitmap_rgb32 &before, const bitmap_rgb32 &after, const rectangle &cliprect);

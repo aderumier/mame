@@ -632,12 +632,7 @@ uint32_t hornet_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap
 	// with -hires3d, the pixels the 2D layer changes are magnified over the 3D
 	hires3d_output *const hires = m_voodoo[Which]->hires();
 	if (hires)
-	{
-		bitmap_rgb32 &below = m_below[Which];
-		if ((below.width() != bitmap.width()) || (below.height() != bitmap.height()))
-			below.allocate(bitmap.width(), bitmap.height());
-		copybitmap(below, bitmap, 0, 0, 0, 0, cliprect);
-	}
+		hires->mark_below(bitmap, m_below[Which], cliprect);
 	m_k037122[Which]->tile_draw(screen, bitmap, cliprect);
 	if (hires)
 		hires->magnify_changes(m_below[Which], bitmap, cliprect);
