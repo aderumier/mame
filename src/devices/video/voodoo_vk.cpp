@@ -111,6 +111,7 @@ struct command
 	u32 stride;         // copy: destination row stride in bytes
 	s32 step;           // copy: source row of destination row y is rect.offset.y + y * step
 	s32 to_x, to_y;     // move: destination corner (native pixels)
+	u8 counted;         // triangles: 1 + the counting interval of their pixels, or 0
 };
 
 inline u32 float_bits(float value)
@@ -305,8 +306,35 @@ struct voodoo_vk::impl : vk3d_context
 		bool busy = false;
 		buffer host[DATA_COUNT];
 		buffer texels;          // texture memory pages the batch uploads
+		u64 number = 0;         // batches are numbered from 1 as they are sent
+		VkQueryPool queries = VK_NULL_HANDLE; // pixels written by counted triangles
+		u32 queries_used = 0;
+		u8 query_interval[1024];  // the counting interval of each query
 	};
 	slot slots[SLOTS];
+	static constexpr u32 QUERIES = 1024;
+
+	// pixel counters, by interval between two resets of the counters (a
+	// ring): the shader's (VKC_* for each interval), the pixels written by
+	// the triangles of the interval (occlusion queries of the finished
+	// batches) and by fast fills; an interval is done when the batch that
+	// holds its last triangles is
+	struct interval
+	{
+		bool closed = false;
+		u64 batch = 0;
+		u64 written = 0;
+		u32 fills = 0;
+	};
+	static constexpr int INTERVALS = 64;
+	buffer counters;
+	bool counting = false;
+	bool counter_queries = false;
+	interval intervals[INTERVALS];
+	int current_interval = 0;
+	u64 sent_batches = 0;
+	u64 done_batches = 0;
+	void harvest(slot &target);
 	int next_slot = 0;
 	buffer data[DATA_COUNT];
 	stream tmu[2];              // texture memory on the GPU (host unused: the batches stage their uploads)
@@ -408,7 +436,10 @@ voodoo_vk::impl::~impl()
 			destroy_buffer(target.texels);
 			if (target.fence)
 				vkDestroyFence(device, target.fence, nullptr);
+			if (target.queries)
+				vkDestroyQueryPool(device, target.queries, nullptr);
 		}
+		destroy_buffer(counters);
 		for (buffer &buf : data)
 			destroy_buffer(buf);
 		for (stream &s : tmu)
@@ -460,6 +491,7 @@ bool voodoo_vk::impl::init(std::string &error)
 	VkPhysicalDeviceFeatures wanted{};
 	wanted.shaderInt64 = VK_TRUE;
 	wanted.dualSrcBlend = VK_TRUE;
+	wanted.occlusionQueryPrecise = VK_TRUE;
 	if (!init_device(error, &wanted))
 		return false;
 	share = std::make_unique<vk3d_share>(*this);
@@ -600,6 +632,24 @@ bool voodoo_vk::impl::init(std::string &error)
 			error = "command buffer allocation failed";
 			return false;
 		}
+	}
+
+	// pixel counters, when the device counts exactly
+	counter_queries = enabled_features().occlusionQueryPrecise && create_buffer(counters, INTERVALS * VKC_SIZE * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+	if (counters.handle)
+		std::memset(counters.mapped, 0, INTERVALS * VKC_SIZE * 4);
+	else if (!create_device_buffer(counters, INTERVALS * VKC_SIZE * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+	{
+		error = "counter buffer creation failed";
+		return false;
+	}
+	for (slot &target : slots)
+	{
+		VkQueryPoolCreateInfo query_info{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+		query_info.queryType = VK_QUERY_TYPE_OCCLUSION;
+		query_info.queryCount = QUERIES;
+		if (counter_queries && (vkCreateQueryPool(device, &query_info, nullptr, &target.queries) != VK_SUCCESS))
+			counter_queries = false;
 	}
 
 	lookup_data.resize(VKL_STATIC_SIZE);
@@ -1173,6 +1223,21 @@ void voodoo_vk::impl::wait_slot(slot &target)
 		failed = true;
 	wait_ticks += osd_ticks() - start;
 	target.busy = false;
+	done_batches = std::max(done_batches, target.number);
+	harvest(target);
+}
+
+
+void voodoo_vk::impl::harvest(slot &target)
+{
+	// the pixels written by the counted triangles of a finished batch
+	if (!target.queries_used)
+		return;
+	u64 results[QUERIES];
+	if (vkGetQueryPoolResults(device, target.queries, 0, target.queries_used, sizeof(u64) * target.queries_used, results, sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+		for (u32 i = 0; i < target.queries_used; i++)
+			intervals[target.query_interval[i]].written += results[i];
+	target.queries_used = 0;
 }
 
 
@@ -1330,7 +1395,7 @@ void voodoo_vk::impl::add(command const &cmd)
 	if (!commands.empty() && (cmd.type != CMD_CLEAR) && (cmd.type != CMD_COPY) && (cmd.type != CMD_MOVE))
 	{
 		command &last = commands.back();
-		if ((last.type == cmd.type) && (last.buffer == cmd.buffer) && (last.key == cmd.key) &&
+		if ((last.type == cmd.type) && (last.buffer == cmd.buffer) && (last.key == cmd.key) && (last.counted == cmd.counted) &&
 				(last.first + last.count == cmd.first) && !std::memcmp(&last.rect, &cmd.rect, sizeof(VkRect2D)))
 		{
 			last.count += cmd.count;
@@ -1504,7 +1569,7 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 	if (descriptors_dirty)
 	{
 		wait_all();
-		buffer const *const sources[VKB_COUNT] = { &data[DATA_RECORDS], &data[DATA_OFFSETS], &data[DATA_LOOKUP], &tmu[0].device, tmu[1].device.handle ? &tmu[1].device : &tmu[0].device, &data[DATA_PIXELS] };
+		buffer const *const sources[VKB_COUNT] = { &data[DATA_RECORDS], &data[DATA_OFFSETS], &data[DATA_LOOKUP], &tmu[0].device, tmu[1].device.handle ? &tmu[1].device : &tmu[0].device, &data[DATA_PIXELS], &counters };
 		VkDescriptorBufferInfo infos[VKB_COUNT];
 		VkWriteDescriptorSet writes[VKB_COUNT];
 		for (int i = 0; i < VKB_COUNT; i++)
@@ -1541,6 +1606,8 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 	VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(cmd, &begin);
+	if (sl.queries)
+		vkCmdResetQueryPool(cmd, sl.queries, 0, QUERIES);
 
 	// uploads, once the previous batch is done reading the device buffers
 	VkMemoryBarrier reused{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -1570,6 +1637,14 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 	u32 bound = ~0U;
 	size_t skip_until = 0;
 	bool skipping = false;
+	bool query_open = false;
+	u8 query_counted = 0;
+	auto const close_query = [&] ()
+	{
+		if (query_open)
+			vkCmdEndQuery(cmd, sl.queries, sl.queries_used - 1);
+		query_open = false;
+	};
 	for (command const &c : commands)
 	{
 		if (skipping)
@@ -1583,6 +1658,7 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 		{
 			// outside the render pass: the colour buffers are read as textures;
 			// a run of copies shares the barriers
+			close_query();
 			if (current >= 0)
 				vkCmdEndRenderPass(cmd);
 			current = -1;
@@ -1658,6 +1734,7 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 		{
 			// outside the render pass, through the scratch image (the regions
 			// of a copy within one image must not overlap)
+			close_query();
 			if (current >= 0)
 				vkCmdEndRenderPass(cmd);
 			current = -1;
@@ -1716,6 +1793,7 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 		}
 		if (c.buffer != current)
 		{
+			close_query();
 			if (current >= 0)
 				vkCmdEndRenderPass(cmd);
 			begin_pass(cmd, c.buffer);
@@ -1753,12 +1831,28 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
 			bound = key;
 		}
+		if ((c.type == CMD_TRIANGLES) && c.counted)
+		{
+			// a query counts the pixels of one interval
+			if (query_open && (query_counted != c.counted))
+				close_query();
+			if (!query_open && (sl.queries_used < QUERIES))
+			{
+				sl.query_interval[sl.queries_used] = c.counted - 1;
+				vkCmdBeginQuery(cmd, sl.queries, sl.queries_used++, VK_QUERY_CONTROL_PRECISE_BIT);
+				query_open = true;
+				query_counted = c.counted;
+			}
+		}
+		else
+			close_query();
 		vkCmdSetScissor(cmd, 0, 1, &c.rect);
 		if (c.type == CMD_TRIANGLES)
 			vkCmdDraw(cmd, c.count * 3, 1, c.first * 3, 0);
 		else
 			vkCmdDraw(cmd, c.count * 6, 1, c.first * 6, 0);
 	}
+	close_query();
 	if (current >= 0)
 		vkCmdEndRenderPass(cmd);
 
@@ -1837,11 +1931,20 @@ bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *s
 			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0, nullptr);
 		}
 	}
+	if (counting)
+	{
+		// the counters are read by the host once the batch is done
+		VkMemoryBarrier counted{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		counted.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		counted.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &counted, 0, nullptr, 0, nullptr);
+	}
 	vkEndCommandBuffer(cmd);
 	VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers = &cmd;
 	vkResetFences(device, 1, &sl.fence);
+	sl.number = ++sent_batches;
 	bool const ok = vkQueueSubmit(queue, 1, &submit, sl.fence) == VK_SUCCESS;
 	if (ok && shared)
 		share->submitted(*shared, true);
@@ -2133,7 +2236,7 @@ void voodoo_vk::triangle(int buffer, bool has_aux, poly_data const &poly, voodoo
 	r[VKR_STIPPLE] = poly.stipple;
 	r[VKR_ALPHAREF] = poly.alpharef;
 	r[VKR_FOGTABLE] = (fogmode.enable_fog() && !fogmode.fog_constant() && (fogmode.fog_zalpha() == 0)) ? s.fog_table(state.fogblend, state.fogdelta) : 0;
-	r[VKR_MISC] = state.fogdelta_mask | (state.bilinear_mask << 8);
+	r[VKR_MISC] = state.fogdelta_mask | (state.bilinear_mask << 8) | (s.counting ? (VKM_COUNT | (s.current_interval << VKM_INTERVAL_SHIFT)) : 0);
 	r[VKR_TMUCONFIG] = state.tmu_config;
 	s32 const start[5] = { poly.startr, poly.startg, poly.startb, poly.starta, poly.startz };
 	s32 const ddx[5] = { poly.drdx, poly.dgdx, poly.dbdx, poly.dadx, poly.dzdx };
@@ -2186,6 +2289,7 @@ void voodoo_vk::triangle(int buffer, bool has_aux, poly_data const &poly, voodoo
 	cmd.type = CMD_TRIANGLES;
 	cmd.buffer = s8(buffer);
 	cmd.key = key;
+	cmd.counted = s.counting ? u8(s.current_interval + 1) : 0;
 	// the clip rectangle is in the coordinates of the Y origin, as for a fast
 	// fill: flipped to frame buffer rows with it
 	s32 cliptop = poly.cliptop;
@@ -2537,6 +2641,82 @@ bool voodoo_vk::copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height
 	s.add_copy(buffer, sx, sy, width, height, dest, stride);
 	s.invalidate_narrow(dest, u32(end - dest), -1);
 	return true;
+}
+
+
+bool voodoo_vk::count_pixels(bool enable)
+{
+	impl &s = *m;
+	s.counting = enable && s.counter_queries;
+	return s.counter_queries;
+}
+
+
+void voodoo_vk::count_boundary()
+{
+	impl &s = *m;
+	if (!s.counting)
+		return;
+
+	// the last triangles of the interval are in the batch being built, or
+	// in the last one sent
+	impl::interval &closing = s.intervals[s.current_interval];
+	closing.closed = true;
+	closing.batch = s.commands.empty() ? s.sent_batches : (s.sent_batches + 1);
+
+	// the next one starts from 0, once the GPU is done with its last use
+	s.current_interval = (s.current_interval + 1) % impl::INTERVALS;
+	impl::interval &next = s.intervals[s.current_interval];
+	if (next.closed && (next.batch > s.done_batches))
+		s.wait_all();
+	next = impl::interval();
+	std::memset(reinterpret_cast<u32 *>(s.counters.mapped) + s.current_interval * VKC_SIZE, 0, VKC_SIZE * 4);
+}
+
+
+bool voodoo_vk::count_fastfill(u32 pixels)
+{
+	impl &s = *m;
+	if (!s.counting)
+		return false;
+	s.intervals[s.current_interval].fills += pixels;
+	return true;
+}
+
+
+bool voodoo_vk::pixel_counts(u32 counts[5])
+{
+	impl &s = *m;
+	if (!s.counter_queries)
+		return false;
+
+	// the batches the GPU finished, without waiting for the others
+	for (impl::slot &target : s.slots)
+		if (target.busy && (s.vkGetFenceStatus(s.device, target.fence) == VK_SUCCESS))
+			s.wait_slot(target);
+
+	// the last interval they complete
+	for (int back = 1; back < impl::INTERVALS; back++)
+	{
+		int const index = (s.current_interval + impl::INTERVALS - back) % impl::INTERVALS;
+		impl::interval const &done = s.intervals[index];
+		if (!done.closed)
+			return false;
+		if (done.batch > s.done_batches)
+			continue;
+		u32 const *const c = reinterpret_cast<u32 const *>(s.counters.mapped) + index * VKC_SIZE;
+		u64 const scale2 = u64(s.scale) * s.scale;
+		u64 const in = c[VKC_IN] / scale2, written = done.written / scale2;
+		u64 const chroma = c[VKC_CHROMA] / scale2, afunc = c[VKC_AFUNC] / scale2, stipple = c[VKC_STIPPLE] / scale2;
+		u64 const passed = written + chroma + afunc + stipple;
+		counts[0] = u32(in);
+		counts[1] = u32(chroma);
+		counts[2] = u32((in > passed) ? (in - passed) : 0);
+		counts[3] = u32(afunc);
+		counts[4] = u32(written + done.fills);
+		return true;
+	}
+	return false;
 }
 
 

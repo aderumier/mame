@@ -98,6 +98,8 @@
 	X(vkCmdCopyBufferToImage) \
 	X(vkCmdCopyImageToBuffer) \
 	X(vkCmdCopyImage) \
+	X(vkCmdBeginQuery) \
+	X(vkCmdEndQuery) \
 	X(vkCmdClearColorImage) \
 	X(vkCmdBeginRenderPass) \
 	X(vkCmdEndRenderPass) \

@@ -32,7 +32,7 @@
 #define VKR_STIPPLE      20
 #define VKR_ALPHAREF     21
 #define VKR_FOGTABLE     22     // lookup buffer word of the fog table (delta | blend << 8)
-#define VKR_MISC         23     // fog delta mask | bilinear mask << 8
+#define VKR_MISC         23     // fog delta mask | bilinear mask << 8 | VKM_COUNT
 #define VKR_TMUCONFIG    24
 #define VKR_START        25     // R, G, B, A (12.12), Z (20.12)
 #define VKR_DDX          30     // their X gradients
@@ -77,4 +77,16 @@
 #define VKB_TMU0         3
 #define VKB_TMU1         4
 #define VKB_PIXELS       5
-#define VKB_COUNT        6
+#define VKB_COUNTERS     6
+#define VKB_COUNT        7
+
+// pixel counters (VKB_COUNTERS), by interval, counted by the triangles whose
+// record has VKM_COUNT in VKR_MISC: every fragment, then those the stipple, chroma key
+// and alpha tests (or alpha mask) discard
+#define VKM_COUNT        (1 << 16)
+#define VKM_INTERVAL_SHIFT 17   // + the counting interval << 17 (VKC_SIZE counters each)
+#define VKC_IN           0
+#define VKC_STIPPLE      1
+#define VKC_CHROMA       2
+#define VKC_AFUNC        3
+#define VKC_SIZE         4

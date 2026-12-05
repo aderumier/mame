@@ -8,6 +8,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 #ifdef WATERFALL
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #endif
 
@@ -17,6 +18,7 @@ layout(std430, set = 0, binding = VKB_RECORDS) readonly buffer records_t { uint 
 layout(std430, set = 0, binding = VKB_LOOKUP) readonly buffer lookup_t { uint lut[]; };
 layout(std430, set = 0, binding = VKB_TMU0) readonly buffer tmu0_t { uint ram0[]; };
 layout(std430, set = 0, binding = VKB_TMU1) readonly buffer tmu1_t { uint ram1[]; };
+layout(std430, set = 0, binding = VKB_COUNTERS) buffer counters_t { uint counters[]; };
 
 layout(location = 0) flat in uint base;
 layout(location = 0, index = 0) out vec4 out_color;
@@ -50,6 +52,24 @@ uint R(uint off) { return rec[wbase + off]; }
 int RI(uint off) { return int(rec[wbase + off]); }
 int64_t R64(uint off) { return int64_t(packUint2x32(uvec2(rec[wbase + off], rec[wbase + off + 1u]))); }
 bool B(uint value, int bit) { return ((value >> uint(bit)) & 1u) != 0u; }
+
+// pixel counters: one atomic add per wave (helper invocations do not count)
+bool counting = false;
+uint counter_base = 0u;
+void count(uint counter)
+{
+	if (!counting)
+		return;
+#ifdef WATERFALL
+	uvec4 lanes = subgroupBallot(!gl_HelperInvocation);
+	uint n = subgroupBallotBitCount(lanes);
+	if ((n != 0u) && (gl_SubgroupInvocationID == subgroupBallotFindLSB(lanes)))
+		atomicAdd(counters[counter_base + counter], n);
+#else
+	if (!gl_HelperInvocation)
+		atomicAdd(counters[counter_base + counter], 1u);
+#endif
+}
 
 // texture iteration values: S, T, W start, X gradients, Y gradients
 int64_t ST(uint blk, uint index) { return R64(blk + VKT_ST + 2u * index); }
@@ -400,7 +420,10 @@ bool combine_color(inout ivec4 color, ivec4 texel, int iterz, int64_t iterw, uin
 		default: break;
 	}
 	if (B(fbzmode, 1) && !chroma_key_test(c_other))
+	{
+		count(VKC_CHROMA);
 		return false;
+	}
 
 	// a_other
 	switch ((fbzcp >> 2) & 3u)
@@ -411,7 +434,10 @@ bool combine_color(inout ivec4 color, ivec4 texel, int iterz, int64_t iterw, uin
 		default: c_other.a = 0; break;
 	}
 	if (B(fbzmode, 13) && (c_other.a & 1) == 0)
+	{
+		count(VKC_AFUNC);
 		return false;
+	}
 
 	// c_local and a_local
 	ivec4 c_local;
@@ -558,6 +584,12 @@ void shade()
 	uint alphamode = R(VKR_ALPHAMODE);
 	uint fogmode = R(VKR_FOGMODE);
 
+	// every fragment counts in, when the pixel counters are read
+	uint misc = R(VKR_MISC);
+	counting = (misc & uint(VKM_COUNT)) != 0u;
+	counter_base = ((misc >> VKM_INTERVAL_SHIFT) & 63u) * uint(VKC_SIZE);
+	count(VKC_IN);
+
 	// pixel position: the target rows are the frame buffer rows (scry)
 	int x = int(gl_FragCoord.x);
 	int scry = int(gl_FragCoord.y);
@@ -574,7 +606,10 @@ void shade()
 		{
 			int index = ((scry & 3) << 3) | (~x & 7);
 			if (((stipple >> uint(index)) & 1u) == 0u)
+			{
+				count(VKC_STIPPLE);
 				discard;
+			}
 		}
 		else
 		{
@@ -583,7 +618,10 @@ void shade()
 			uint r = uint(x + 1) & 31u;
 			uint rotated = (r == 0u) ? stipple : ((stipple >> r) | (stipple << (32u - r)));
 			if ((rotated & 0x80000000u) == 0u)
+			{
+				count(VKC_STIPPLE);
 				discard;
+			}
 		}
 	}
 
@@ -630,7 +668,10 @@ void shade()
 	if (!combine_color(color, texel, iterz, iterw, fbzcp, fbzmode))
 		discard;
 	if (B(alphamode, 0) && !alpha_test(alphamode, color.a))
+	{
+		count(VKC_AFUNC);
 		discard;
+	}
 	ivec4 prefog = color;
 	if (B(fogmode, 0))
 		apply_fogging(color, fbzmode, fogmode, fbzcp, x, ditherrow, wfloat, iterz, iterw, iterargb.a);

@@ -742,6 +742,7 @@ protected:
 	// Banshee and later with Vulkan: a narrow target is drawn on the GPU
 	// only, as a GPU buffer of its own (-1 to draw it natively)
 	int hires_narrow_target(voodoo::poly_data const &poly);
+	void hires_fastfill_counted(voodoo::poly_data const &poly);
 	size_t m_hires_guard = 0;                // pixels before the copy of address 0
 	size_t m_hires_size = 0;                 // pixels allocated
 	std::unique_ptr<u16[]> m_hires_fb;       // the copy
