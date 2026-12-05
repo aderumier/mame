@@ -1584,35 +1584,25 @@ void voodoo_banshee_device::execute_blit(u32 data)
 
 			m_renderer->wait("execute_blit(3)");
 
-			switch (m_blt_dst_bpp)
+			// the host data is swizzled as srcFormat asks: bit 20 swaps the bytes
+			// of the dword, bit 21 its two words (Konami Viper games send 16-bit
+			// pixels with both, or with neither for textures such as AI88 sprites)
+			u32 const srcfmt = m_2d_regs.read(banshee_2d_regs::srcFormat);
+			if (BIT(srcfmt, 20))
+				data = swapendian_int32(data);
+			if (BIT(srcfmt, 21))
+				data = (data << 16) | (data >> 16);
+			if (m_blt_dst_bpp != 3)
 			{
-				case 1:
-					m_fbram[addr + 0] = BIT(data, 0, 8);
-					m_fbram[addr + 1] = BIT(data, 8, 8);
-					m_fbram[addr + 2] = BIT(data, 16, 8);
-					m_fbram[addr + 3] = BIT(data, 24, 8);
-					m_blt_dst_x += 4;
-					break;
-
-				case 2:
-					m_fbram[addr + 1] = BIT(data, 0, 8);
-					m_fbram[addr + 0] = BIT(data, 8, 8);
-					m_fbram[addr + 3] = BIT(data, 16, 8);
-					m_fbram[addr + 2] = BIT(data, 24, 8);
-					m_blt_dst_x += 2;
-					break;
-
-				case 3:
-					m_blt_dst_x += 1;
-					break;
-
-				case 4:
-					m_fbram[addr + 3] = BIT(data, 0, 8);
-					m_fbram[addr + 2] = BIT(data, 8, 8);
-					m_fbram[addr + 1] = BIT(data, 16, 8);
-					m_fbram[addr + 0] = BIT(data, 24, 8);
-					m_blt_dst_x += 1;
-					break;
+				m_fbram[addr + 0] = BIT(data, 0, 8);
+				m_fbram[addr + 1] = BIT(data, 8, 8);
+				m_fbram[addr + 2] = BIT(data, 16, 8);
+				m_fbram[addr + 3] = BIT(data, 24, 8);
+				m_blt_dst_x += 4 / m_blt_dst_bpp;
+			}
+			else
+			{
+				m_blt_dst_x += 1;
 			}
 
 			if (m_blt_dst_x >= m_blt_dst_width)
