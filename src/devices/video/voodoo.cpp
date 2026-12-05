@@ -4010,9 +4010,10 @@ int voodoo_1_device::hires_narrow_target(poly_data const &poly)
 //-------------------------------------------------
 //  hires_gpu_blit - a 2D blit out of a copy of a
 //  colour buffer that only the GPU drew, into
-//  memory that is no buffer: the GPU does it, into
-//  its copy of the memory (Banshee and later);
-//  false to do it natively
+//  memory that is no buffer (the GPU does it, into
+//  its copy of the memory) or within that copy (the
+//  GPU moves it there), on Banshee and later; false
+//  to do it natively
 //-------------------------------------------------
 
 bool voodoo_1_device::hires_gpu_blit(u32 srcaddr, u32 srcstride, u32 width, u32 height, u32 dstaddr, u32 dststride)
@@ -4036,8 +4037,15 @@ bool voodoo_1_device::hires_gpu_blit(u32 srcaddr, u32 srcstride, u32 width, u32 
 	if ((sx + width > rowpixels) || (sy + height > m_hires_rows))
 		return false;
 
-	// the destination: no buffer, no narrow target the native rasterizer drew lately
+	// within that copy (as when a frame is shifted): moved there
 	u64 const dstend = u64(dstaddr) + u64(height - 1) * dststride + width * 2;
+	if ((dststride == srcstride) && (dstaddr >= m_hires_slot[slot]) && (dstend <= u64(m_hires_slot[slot]) + size) && !(dstaddr & 1))
+	{
+		u32 const to = (dstaddr - m_hires_slot[slot]) / 2;
+		return m_vk->move_within(slot, sx, sy, width, height, s32(to % rowpixels), s32(to / rowpixels));
+	}
+
+	// the destination: no buffer, no narrow target the native rasterizer drew lately
 	auto const overlaps = [dstaddr, dstend] (u32 base, u32 bytes) { return (base != ~0U) && (dstend > base) && (dstaddr < u64(base) + bytes); };
 	if (dstend > u64(m_fbmask) + 1)
 		return false;
