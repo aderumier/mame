@@ -531,6 +531,351 @@ private:
 
 DEFINE_DEVICE_TYPE_PRIVATE(VIPER_VOODOO3_PCI, viper_voodoo3_pci_device, viper_voodoo3_pci_device, "viper_voodoo3_pci", "3dfx Voodoo 3 PCI config (Viper)")
 
+
+/*****************************************************************************
+
+    Serial boards of the Viper games, on a channel of the PC16552: they
+    follow the line settings the game gives the channel, and send queued
+    bytes
+
+*****************************************************************************/
+
+namespace {
+
+class viper_serial_board_device : public device_t, public device_serial_interface
+{
+public:
+	auto txd_handler() { return m_txd.bind(); }
+	void rxd_w(int state) { device_serial_interface::rx_w(state); }
+
+	// the line settings the game gives the channel
+	void set_line(u32 divisor, u8 lcr);
+
+protected:
+	viper_serial_board_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock, u32 divisor);
+
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+
+	virtual void rcv_complete() override;
+	virtual void tra_callback() override;
+	virtual void tra_complete() override;
+
+	// a byte from the game
+	virtual void received(u8 data) { }
+
+	// queue bytes to send; true when the game set the line up and the
+	// previous ones were sent
+	bool ready() const { return m_line_set && m_queue.empty(); }
+	void send(u8 const *data, size_t length);
+
+private:
+	devcb_write_line m_txd;
+	u32 const m_divisor;                // the rate until the game sets one
+	bool m_line_set = false;
+	std::vector<u8> m_queue;
+	size_t m_sent = 0;
+};
+
+viper_serial_board_device::viper_serial_board_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock, u32 divisor)
+	: device_t(mconfig, type, tag, owner, clock)
+	, device_serial_interface(mconfig, *this)
+	, m_txd(*this)
+	, m_divisor(divisor)
+{
+}
+
+void viper_serial_board_device::device_start()
+{
+	save_item(NAME(m_line_set));
+	save_item(NAME(m_queue));
+	save_item(NAME(m_sent));
+}
+
+void viper_serial_board_device::device_reset()
+{
+	set_data_frame(1, 8, PARITY_NONE, STOP_BITS_1);
+	set_rate(clock(), m_divisor * 16);
+	m_line_set = false;
+	m_queue.clear();
+	m_sent = 0;
+	m_txd(1);
+}
+
+void viper_serial_board_device::set_line(u32 divisor, u8 lcr)
+{
+	int const bits = (lcr & 3) + 5;
+	stop_bits_t const stop = !BIT(lcr, 2) ? STOP_BITS_1 : (bits == 5) ? STOP_BITS_1_5 : STOP_BITS_2;
+	parity_t parity = PARITY_NONE;
+	if (BIT(lcr, 3))
+		parity = BIT(lcr, 5) ? (BIT(lcr, 4) ? PARITY_SPACE : PARITY_MARK) : (BIT(lcr, 4) ? PARITY_EVEN : PARITY_ODD);
+	set_data_frame(1, bits, parity, stop);
+	if (divisor)
+	{
+		set_rate(clock(), divisor * 16);
+		m_line_set = true;
+	}
+}
+
+void viper_serial_board_device::send(u8 const *data, size_t length)
+{
+	m_queue.insert(m_queue.end(), data, data + length);
+	if (is_transmit_register_empty())
+		tra_complete();
+}
+
+void viper_serial_board_device::rcv_complete()
+{
+	receive_register_extract();
+	received(get_received_char());
+}
+
+void viper_serial_board_device::tra_callback()
+{
+	m_txd(transmit_register_get_data_bit());
+}
+
+void viper_serial_board_device::tra_complete()
+{
+	if (m_sent < m_queue.size())
+		transmit_register_setup(m_queue[m_sent++]);
+	if (m_sent == m_queue.size())
+	{
+		m_queue.clear();
+		m_sent = 0;
+	}
+}
+
+} // anonymous namespace
+
+
+/*****************************************************************************
+
+    Police 911 body sensor (game A00)
+
+    Two distance sensors above the player, one on each side: it streams
+    four-byte frames on UART B, two bytes below 0x40 and the distances to
+    the player's head from each sensor (0x20 to 0xfc). The game takes the
+    lateral position from their difference and how far down the head is
+    from their sum, relative to where the player stood when it started
+    measuring; here the player leans left or right or ducks with inputs
+
+*****************************************************************************/
+
+namespace {
+
+class p911_body_sensor_device : public viper_serial_board_device
+{
+public:
+	p911_body_sensor_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
+
+	// it sends only while the board asserts RTS (active low)
+	void rts_w(int state) { m_rts = !state; }
+
+protected:
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
+
+private:
+	TIMER_CALLBACK_MEMBER(report);
+
+	required_ioport m_body;
+	emu_timer *m_timer = nullptr;
+	bool m_rts = false;
+};
+
+} // anonymous namespace
+
+DEFINE_DEVICE_TYPE_PRIVATE(P911_BODY_SENSOR, p911_body_sensor_device, p911_body_sensor_device, "p911_body_sensor", "Police 911 body sensor")
+
+namespace {
+
+p911_body_sensor_device::p911_body_sensor_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
+	: viper_serial_board_device(mconfig, P911_BODY_SENSOR, tag, owner, clock, 26)
+	, m_body(*this, "BODY")
+{
+}
+
+static INPUT_PORTS_START( p911_body_sensor )
+	PORT_START("BODY")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_JOYSTICK_LEFT ) PORT_NAME("Body Lean Left")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICK_RIGHT ) PORT_NAME("Body Lean Right")
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICK_DOWN ) PORT_NAME("Body Duck")
+INPUT_PORTS_END
+
+ioport_constructor p911_body_sensor_device::device_input_ports() const
+{
+	return INPUT_PORTS_NAME(p911_body_sensor);
+}
+
+void p911_body_sensor_device::device_start()
+{
+	viper_serial_board_device::device_start();
+	m_timer = timer_alloc(FUNC(p911_body_sensor_device::report), this);
+	save_item(NAME(m_rts));
+}
+
+void p911_body_sensor_device::device_reset()
+{
+	viper_serial_board_device::device_reset();
+	m_timer->adjust(attotime::from_msec(8), 0, attotime::from_msec(8));
+}
+
+TIMER_CALLBACK_MEMBER(p911_body_sensor_device::report)
+{
+	if (!m_rts || !ready())
+		return;
+
+	// distances from the left and right sensors: standing, leaning (closer
+	// to one sensor, farther from the other) or ducking (farther from both)
+	u8 const body = m_body->read();
+	int const height = BIT(body, 2) ? 0xb0 : 0x60;
+	int const lean = (BIT(body, 0) ? -0x50 : 0) + (BIT(body, 1) ? 0x50 : 0);
+	u8 const frame[4] = { 0x00, 0x00, u8(std::clamp(height + lean, 0x20, 0xfc)), u8(std::clamp(height - lean, 0x20, 0xfc)) };
+	send(frame, 4);
+}
+
+} // anonymous namespace
+
+
+/*****************************************************************************
+
+    Police 911 sensor board (game A00)
+
+    Talks to the game on UART A (the first channel of the PC16552) in
+    frames of '@', two hex digits of length, that many characters and two
+    hex digits of their sum (folded below 0x100 by subtracting 0xff). On
+    its own it reports "T" and eight hex digits, the time of its clock as
+    the game counts it (seconds, from the date it keeps in the M48T58), and
+    "D" and two hex digits, the region it is set for (0 JAE, 1 UAE, 2 EAE,
+    3 AAE, 4 KAE); at power on the game waits for both, then checks the
+    time against its own clock and the region against its identity.
+
+*****************************************************************************/
+
+namespace {
+
+class p911_sensor_device : public viper_serial_board_device
+{
+public:
+	p911_sensor_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
+
+	template <typename T> void set_timekeeper(T &&tag) { m_rtc.set_tag(std::forward<T>(tag)); }
+	void set_region(u8 region) { m_region = region; }
+
+protected:
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
+
+	virtual void received(u8 data) override;
+
+private:
+	TIMER_CALLBACK_MEMBER(report);
+	void send_frame(std::string const &text);
+	u32 clock_seconds();
+
+	required_device<timekeeper_device> m_rtc;
+	required_ioport m_fitted;
+	emu_timer *m_timer = nullptr;
+	u8 m_region = 3;
+	bool m_time_next = true;            // reports alternate between the time and the region
+	std::string m_frame;                // frame being received from the game
+};
+
+} // anonymous namespace
+
+DEFINE_DEVICE_TYPE_PRIVATE(P911_SENSOR, p911_sensor_device, p911_sensor_device, "p911_sensor", "Police 911 sensor board")
+
+namespace {
+
+p911_sensor_device::p911_sensor_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
+	: viper_serial_board_device(mconfig, P911_SENSOR, tag, owner, clock, 55)
+	, m_rtc(*this, finder_base::DUMMY_TAG)
+	, m_fitted(*this, "FITTED")
+{
+}
+
+static INPUT_PORTS_START( p911_sensor )
+	// only fitted at the factory: the game sets the machine up from it
+	PORT_START("FITTED")
+	PORT_CONFNAME( 0x01, 0x00, "Factory setup board" )
+	PORT_CONFSETTING( 0x00, DEF_STR( No ) )
+	PORT_CONFSETTING( 0x01, DEF_STR( Yes ) )
+INPUT_PORTS_END
+
+ioport_constructor p911_sensor_device::device_input_ports() const
+{
+	return INPUT_PORTS_NAME(p911_sensor);
+}
+
+void p911_sensor_device::device_start()
+{
+	viper_serial_board_device::device_start();
+	m_timer = timer_alloc(FUNC(p911_sensor_device::report), this);
+	save_item(NAME(m_time_next));
+}
+
+void p911_sensor_device::device_reset()
+{
+	viper_serial_board_device::device_reset();
+	m_frame.clear();
+	m_timer->adjust(attotime::from_msec(100), 0, attotime::from_msec(100));
+}
+
+u32 p911_sensor_device::clock_seconds()
+{
+	// the date the M48T58 keeps (BCD), counted as the game counts it
+	auto const bcd = [this] (offs_t offset, u8 tens) { u8 const value = m_rtc->read(offset); return ((value >> 4) & tens) * 10 + (value & 0x0f); };
+	s32 const seconds = bcd(0x1ff9, 7), minutes = bcd(0x1ffa, 7), hours = bcd(0x1ffb, 3);
+	s32 const date = bcd(0x1ffd, 3), month = bcd(0x1ffe, 1) - 1, year = bcd(0x1fff, 15) + 100;
+	s32 const shifted = (month < 2) ? (month + 10) : (month - 2);
+	u32 const days = u32(((year - 100 + ((month >= 2) ? 1 : 0)) * 1461 + 3) >> 2) + u32((shifted * 153 + 2) / 5) + date - 1 - 306;
+	return days * 86400 + hours * 3600 + minutes * 60 + seconds;
+}
+
+TIMER_CALLBACK_MEMBER(p911_sensor_device::report)
+{
+	if (!m_fitted->read() || !ready())
+		return;
+	if (m_time_next)
+		send_frame(util::string_format("T%08X", clock_seconds()));
+	else
+		send_frame(util::string_format("D%02X", m_region));
+	m_time_next = !m_time_next;
+}
+
+void p911_sensor_device::send_frame(std::string const &text)
+{
+	u32 sum = 0;
+	for (char c : text)
+		sum += u8(c);
+	while (sum >= 0x100)
+		sum -= 0xff;
+	std::string const frame = util::string_format("@%02X%s%02X", text.size(), text, sum);
+	send(reinterpret_cast<u8 const *>(frame.data()), frame.size());
+}
+
+void p911_sensor_device::received(u8 data)
+{
+	// commands of the game, in the same frames: logged until known
+	if (data == '@')
+		m_frame.clear();
+	m_frame.push_back(char(data));
+	if (m_frame.size() >= 3)
+	{
+		unsigned length = 0;
+		if ((sscanf(m_frame.c_str() + 1, "%2x", &length) == 1) && (m_frame.size() == length + 5))
+		{
+			logerror("command %s\n", m_frame);
+			m_frame.clear();
+		}
+	}
+}
+
+} // anonymous namespace
+
 viper_voodoo3_pci_device::viper_voodoo3_pci_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: pci_device(mconfig, VIPER_VOODOO3_PCI, tag, owner, clock)
 {
@@ -655,7 +1000,9 @@ public:
 		m_io_ppp_sensors(*this, "SENSOR%u", 1U),
 		m_dmadac(*this, { "dacr", "dacl" }),
 		m_rifle_x(*this, "RIFLE_X"),
-		m_rifle_y(*this, "RIFLE_Y")
+		m_rifle_y(*this, "RIFLE_Y"),
+		m_p911_sensor(*this, "sensor"),
+		m_p911_body(*this, "body_sensor")
 	{
 	}
 
@@ -664,6 +1011,7 @@ public:
 	void viper_omz(machine_config &config) ATTR_COLD;
 	void viper_fullbody(machine_config &config) ATTR_COLD;
 	void viper_fbdongle(machine_config &config) ATTR_COLD;
+	template <u8 Region> void viper_p911(machine_config &config) ATTR_COLD;
 
 	void init_viper() ATTR_COLD;
 	void init_vipercf() ATTR_COLD;
@@ -716,6 +1064,7 @@ private:
 
 	void viper_map(address_map &map) ATTR_COLD;
 	void viper_ppp_map(address_map &map) ATTR_COLD;
+	void viper_p911_map(address_map &map) ATTR_COLD;
 	void omz3d_map(address_map &map) ATTR_COLD;
 
 	TIMER_CALLBACK_MEMBER(epic_global_timer_callback);
@@ -854,6 +1203,14 @@ protected:
 	// serial lines are bits of 0xffe20000 (writes) and 0xffe28000 (reads)
 	optional_ioport m_rifle_x;
 	optional_ioport m_rifle_y;
+
+	// Police 911: the sensor board on UART A, which follows the line
+	// settings the game gives it
+	optional_device<p911_sensor_device> m_p911_sensor;
+	optional_device<p911_body_sensor_device> m_p911_body;
+	u8 m_com_lcr[2]{};
+	u16 m_com_divisor[2]{};
+	void p911_duart_w(offs_t offset, u8 data);
 	struct rifle_adc_state
 	{
 		u8 selected = 0;
@@ -2011,6 +2368,35 @@ void viper_state::viper_map(address_map &map)
 	map(0xfff00000, 0xfff3ffff).rom().region("user1", 0);       // Boot ROM
 }
 
+void viper_state::viper_p911_map(address_map &map)
+{
+	viper_map(map);
+	map(0xffe00000, 0xffe0000f).w(FUNC(viper_state::p911_duart_w));
+}
+
+void viper_state::p911_duart_w(offs_t offset, u8 data)
+{
+	// the divisor (DLAB set) and line control of each UART, for its board
+	int const chan = BIT(offset, 3);
+	u8 const reg = offset & 7;
+	u8 &lcr = m_com_lcr[chan];
+	u16 &divisor = m_com_divisor[chan];
+	if (BIT(lcr, 7) && (reg == 0))
+		divisor = (divisor & 0xff00) | data;
+	else if (BIT(lcr, 7) && (reg == 1))
+		divisor = (divisor & 0x00ff) | (data << 8);
+	else if (reg == 3)
+		lcr = data;
+	if ((reg == 3) || (BIT(lcr, 7) && (reg <= 1)))
+	{
+		if (chan == 0)
+			m_p911_sensor->set_line(divisor, lcr);
+		else
+			m_p911_body->set_line(divisor, lcr);
+	}
+	m_duart_com->write(offset, data);
+}
+
 void viper_state::viper_ppp_map(address_map &map)
 {
 	viper_map(map);
@@ -2315,17 +2701,18 @@ INPUT_PORTS_START( p911 )
 	PORT_BIT(0x80, IP_ACTIVE_LOW, IPT_UNKNOWN )
 
 	// TODO: corrupted GFXs on calibration screen
+	// (no keys: the arrow keys move the body for the sensor)
 	PORT_MODIFY("GUN0")
-	PORT_BIT( 0x07ff, 0x2f8, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(Y, -1.0, 0.0, 0) PORT_MINMAX( 0x00e0, 0x0510 ) PORT_SENSITIVITY(15) PORT_KEYDELTA(1) PORT_PLAYER(1)
+	PORT_BIT( 0x07ff, 0x2f8, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(Y, -1.0, 0.0, 0) PORT_MINMAX( 0x00e0, 0x0510 ) PORT_SENSITIVITY(15) PORT_KEYDELTA(1) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID) PORT_PLAYER(1)
 
 	PORT_MODIFY("GUN1")
-	PORT_BIT( 0x01ff, 0x0e7, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x0020, 0x01af) PORT_SENSITIVITY(15) PORT_KEYDELTA(1) PORT_PLAYER(1)
+	PORT_BIT( 0x01ff, 0x0e7, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x0020, 0x01af) PORT_SENSITIVITY(15) PORT_KEYDELTA(1) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID) PORT_PLAYER(1)
 
 	PORT_MODIFY("GUN2")
-	PORT_BIT( 0x07ff, 0x2f8, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(Y, -1.0, 0.0, 0) PORT_MINMAX( 0x00e0, 0x0510 ) PORT_SENSITIVITY(15) PORT_KEYDELTA(1) PORT_PLAYER(2)
+	PORT_BIT( 0x07ff, 0x2f8, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(Y, -1.0, 0.0, 0) PORT_MINMAX( 0x00e0, 0x0510 ) PORT_SENSITIVITY(15) PORT_KEYDELTA(1) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID) PORT_PLAYER(2)
 
 	PORT_MODIFY("GUN3")
-	PORT_BIT( 0x01ff, 0x0e7, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x0020, 0x01af) PORT_SENSITIVITY(15) PORT_KEYDELTA(1) PORT_PLAYER(2)
+	PORT_BIT( 0x01ff, 0x0e7, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x0020, 0x01af) PORT_SENSITIVITY(15) PORT_KEYDELTA(1) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID) PORT_PLAYER(2)
 INPUT_PORTS_END
 
 INPUT_PORTS_START( p9112 )
@@ -2920,6 +3307,7 @@ void viper_state::machine_start()
 		{ "code1d",   0x000a2578, 0x881e000e, 200 }, // lbz/extsb./bne flag poll
 		{ "sscopex",  0x000b1eb8, 0x881f000b, 200 }, // lbz/extsb./beq flag poll
 		{ "sscopefh", 0x010ada08, 0x2c030000, 200 }, // bl status / cmpi / beq poll
+		{ "p911",     0x0000f14c, 0x48000000, 200 }, // b . waiting for an interrupt
 	};
 	for (const auto &l : idle_loops)
 		if (!strcmp(system().name, l.name) || !strcmp(system().parent, l.name))
@@ -3202,6 +3590,28 @@ void viper_state::viper_fbdongle(machine_config &config)
 {
 	viper_fullbody(config);
 	DS2430A(config, m_ds2430_ext);
+}
+
+template <u8 Region>
+void viper_state::viper_p911(machine_config &config)
+{
+	viper_fullbody(config);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::viper_p911_map);
+
+	// the sensor board talks to UART A
+	P911_SENSOR(config, m_p911_sensor, XTAL(19'660'800));
+	m_p911_sensor->set_timekeeper("m48t58");
+	m_p911_sensor->set_region(Region);
+	ns16550_device &chan0 = *subdevice<ns16550_device>("duart_com:chan0");
+	chan0.out_tx_callback().set(m_p911_sensor, FUNC(p911_sensor_device::rxd_w));
+	m_p911_sensor->txd_handler().set(chan0, FUNC(ns16550_device::rx_w));
+
+	// the body sensor talks to UART B
+	P911_BODY_SENSOR(config, m_p911_body, XTAL(19'660'800));
+	ns16550_device &chan1 = *subdevice<ns16550_device>("duart_com:chan1");
+	chan1.out_tx_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rxd_w));
+	m_p911_body->txd_handler().set(chan1, FUNC(ns16550_device::rx_w));
+	chan1.out_rts_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rts_w));
 }
 
 void viper_state::omz3d_map(address_map &map)
@@ -3847,13 +4257,13 @@ GAME(2001, jpark3u,   jpark3,    viper,     jpark3,     viper_state, init_viperc
 GAME(2001, mocapglf,  kviper,    viper_omz, mocapglf,   viper_subscreen_state, init_vipercf,  ROT90, "Konami", "Mocap Golf (ver EAA:B)", MACHINE_NOT_WORKING)
 GAME(2001, mocapb,    kviper,    viper_fullbody, mocapb,     viper_state, init_vipercf,  ROT90, "Konami", "Mocap Boxing (ver AAB)", MACHINE_NOT_WORKING)
 GAME(2001, mocapbj,   mocapb,    viper_fullbody, mocapb,     viper_state, init_vipercf,  ROT90, "Konami", "Mocap Boxing (ver JAA)", MACHINE_NOT_WORKING)
-GAME(2000, p911,      kviper,    viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAE)", MACHINE_NOT_WORKING)
-GAME(2000, p911k,     p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAE)", MACHINE_NOT_WORKING)
-GAME(2000, p911ac,    p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAC)", MACHINE_NOT_WORKING)
-GAME(2000, p911kc,    p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAC)", MACHINE_NOT_WORKING)
-GAME(2000, p911ud,    p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 911 (ver UAD)", MACHINE_NOT_WORKING)
-GAME(2000, p911ed,    p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 24/7 (ver EAD)", MACHINE_NOT_WORKING)
-GAME(2000, p911j,     p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver JAE)", MACHINE_NOT_WORKING)
+GAME(2000, p911,      kviper,    viper_p911<3>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAE)", MACHINE_NOT_WORKING)
+GAME(2000, p911k,     p911,      viper_p911<4>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAE)", MACHINE_NOT_WORKING)
+GAME(2000, p911ac,    p911,      viper_p911<3>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAC)", MACHINE_NOT_WORKING)
+GAME(2000, p911kc,    p911,      viper_p911<4>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAC)", MACHINE_NOT_WORKING)
+GAME(2000, p911ud,    p911,      viper_p911<1>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 911 (ver UAD)", MACHINE_NOT_WORKING)
+GAME(2000, p911ed,    p911,      viper_p911<2>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 24/7 (ver EAD)", MACHINE_NOT_WORKING)
+GAME(2000, p911j,     p911,      viper_p911<0>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver JAE)", MACHINE_NOT_WORKING)
 GAME(2001, p9112,     kviper,    viper_fbdongle,     p9112,      viper_state, init_vipercf,  ROT90, "Konami", "Police 911 2 (VER. UAA:B)", MACHINE_NOT_WORKING)
 GAME(2001, sscopex,   kviper,    viper,     sscopex,    viper_subscreen_state, init_vipercf,  ROT0,  "Konami", "Silent Scope EX (ver EAC 1.20)", MACHINE_NOT_WORKING)
 GAME(2001, sscopexu,  sscopex,   viper,     sscopex,    viper_subscreen_state, init_vipercf,  ROT0,  "Konami", "Silent Scope EX (ver UAC 1.20)", MACHINE_NOT_WORKING)
