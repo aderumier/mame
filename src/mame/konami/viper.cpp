@@ -3323,6 +3323,7 @@ void viper_state::machine_start()
 
 	/* configure fast RAM regions for DRC */
 	m_maincpu->ppcdrc_add_fastram(0x00000000, 0x00ffffff, false, m_workram);
+	m_maincpu->ppcdrc_add_fastram(0x01000000, 0x01ffffff, false, m_workram); // the mirror, where some games run (p9112, sscopefh)
 
 	widescreen_start();
 
