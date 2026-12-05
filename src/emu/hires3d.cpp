@@ -236,6 +236,20 @@ void hires3d_output::upscale(const bitmap_rgb32 &source, bitmap_rgb32 &dest, con
 }
 
 
+void hires3d_output::mark_below(bitmap_rgb32 &native, bitmap_rgb32 &below, const rectangle &cliprect) const
+{
+	if ((below.width() != native.width()) || (below.height() != native.height()))
+		below.allocate(native.width(), native.height());
+	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+	{
+		u32 *const src = &native.pix(y);
+		u32 *const dst = &below.pix(y);
+		for (int x = cliprect.left(); x <= cliprect.right(); x++)
+			dst[x] = src[x] &= 0x00ffffff;
+	}
+}
+
+
 void hires3d_output::magnify_changes(const bitmap_rgb32 &before, const bitmap_rgb32 &after, const rectangle &cliprect)
 {
 	int const scale = m_scale;

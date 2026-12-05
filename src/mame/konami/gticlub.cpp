@@ -982,11 +982,7 @@ uint32_t hangplt_state::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 	// with -hires3d, the pixels the 2D layer changes are magnified over the 3D
 	hires3d_output *const hires = m_voodoo[Which]->hires();
 	if (hires)
-	{
-		if ((m_below[Which].width() != bitmap.width()) || (m_below[Which].height() != bitmap.height()))
-			m_below[Which].allocate(bitmap.width(), bitmap.height());
-		copybitmap(m_below[Which], bitmap, 0, 0, 0, 0, cliprect);
-	}
+		hires->mark_below(bitmap, m_below[Which], cliprect);
 	m_k001604[Which]->draw_front_layer(screen, bitmap, cliprect);
 	if (hires)
 		hires->magnify_changes(m_below[Which], bitmap, cliprect);
