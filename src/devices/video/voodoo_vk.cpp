@@ -331,6 +331,7 @@ struct voodoo_vk::impl : vk3d_context
 	// pending work
 	std::vector<u32> record_data;
 	std::vector<u32> offset_data;
+	size_t idle_check = 0;      // triangles in the batch when the GPU is next checked for idleness
 	std::vector<u32> pixel_data;
 	std::vector<command> commands;
 	bool textured_pending = false;
@@ -375,6 +376,7 @@ struct voodoo_vk::impl : vk3d_context
 	bool create_narrow(int target);
 	void destroy_narrow(int target);
 	void leave_narrow();
+	void send_when_due();
 	void invalidate_narrow(u32 offset, u32 bytes, int except);
 	void begin_pass(VkCommandBuffer cmd, int buffer);
 	bool flush(int readback_index, bool wait, vk3d_share::target *shared = nullptr, s32 sx = 0, s32 sy = 0);
@@ -1186,6 +1188,7 @@ void voodoo_vk::impl::reset_batch()
 	commands.clear();
 	record_data.clear();
 	offset_data.clear();
+	idle_check = 0;
 	pixel_data.clear();
 	lookup_data.resize(VKL_STATIC_SIZE);
 	palettes.clear();
@@ -1331,14 +1334,30 @@ void voodoo_vk::impl::add(command const &cmd)
 				(last.first + last.count == cmd.first) && !std::memcmp(&last.rect, &cmd.rect, sizeof(VkRect2D)))
 		{
 			last.count += cmd.count;
+			send_when_due();
 			return;
 		}
 	}
 	commands.push_back(cmd);
+	send_when_due();
+}
 
-	// send batches to the GPU as they fill, without waiting: the GPU draws
-	// while the emulation goes on
-	if ((offset_data.size() >= 256) || (pixel_data.size() >= 2 * 16384) || (lookup_data.size() >= VKL_STATIC_SIZE + 65536))
+
+void voodoo_vk::impl::send_when_due()
+{
+	// send a batch to the GPU without waiting when the GPU ran out of work
+	// (checked every 64 triangles from 1024 on), else when it is large: each
+	// batch costs the GPU a fixed time (its barriers flush the caches), so
+	// while the GPU is busy the triangles wait in a larger batch
+	size_t const triangles = offset_data.size();
+	bool idle = false;
+	if (triangles >= std::max<size_t>(idle_check, 1024))
+	{
+		idle_check = triangles + 64;
+		slot const &last = slots[(next_slot + SLOTS - 1) % SLOTS];
+		idle = !last.busy || (vkGetFenceStatus(device, last.fence) == VK_SUCCESS);
+	}
+	if (idle || (triangles >= 4096) || (pixel_data.size() >= 2 * 16384) || (lookup_data.size() >= VKL_STATIC_SIZE + 65536))
 		flush(-1, false);
 }
 
