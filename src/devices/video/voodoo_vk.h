@@ -99,6 +99,22 @@ public:
 	// fetch_memory() (or tmu_written(), which calls it); false if it cannot
 	bool copy_to_memory(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride);
 
+	// count the pixels of the triangles from now on (or stop); false if the
+	// GPU cannot count them exactly
+	bool count_pixels(bool enable);
+
+	// the counters were reset: the pixels count in a new interval
+	void count_boundary();
+
+	// a fast fill wrote pixels of the colour buffer: they count out in the
+	// current interval; false when not counting
+	bool count_fastfill(u32 pixels);
+
+	// the counts of the last interval the GPU finished (they lag the
+	// drawing), in native pixels: pixels in, chroma key failures, depth
+	// test failures, alpha test failures and pixels out; false if none
+	bool pixel_counts(u32 counts[5]);
+
 	// 2D blit of a rectangle of a colour buffer (native pixels) to (dx, dy)
 	// in the same buffer, on the GPU; the rectangles may overlap; false if it
 	// cannot

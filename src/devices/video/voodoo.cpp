@@ -2191,9 +2191,20 @@ u32 voodoo_1_device::reg_vretrace_r(u32 chipmask, u32 regnum)
 
 u32 voodoo_1_device::reg_stats_r(u32 chipmask, u32 regnum)
 {
-	// only the native rasterizer counts the pixels that pass or fail the
-	// tests: it must draw for a while when only the GPU drew
-	hires_native_read();
+	// with -hires3d, the GPU counts the pixels of what only it drew, by
+	// interval between two counter resets: the registers show the last
+	// interval it finished (a frame or two late); else only the native
+	// rasterizer counts them: it must draw for a while
+	if (m_vk && m_vk->count_pixels(true) && gpu_only())
+	{
+		static u32 const counters[5] = { voodoo_regs::reg_fbiPixelsIn, voodoo_regs::reg_fbiChromaFail, voodoo_regs::reg_fbiZfuncFail, voodoo_regs::reg_fbiAfuncFail, voodoo_regs::reg_fbiPixelsOut };
+		u32 counts[5];
+		if (m_vk->pixel_counts(counts))
+			for (int i = 0; i < 5; i++)
+				m_reg.write(counters[i], counts[i]);
+	}
+	else
+		hires_native_read();
 	update_statistics(true);
 	return m_reg.read(regnum);
 }
@@ -2485,6 +2496,7 @@ u32 voodoo_1_device::reg_fastfill_w(u32 chipmask, u32 regnum, u32 data)
 		// the count of poly_manager::render_tile: sorting the corners by row
 		// swaps the columns too, and a tile whose left is past its right is empty
 		pixels = (fbzmode.rgb_buffer_mask() || fbzmode.aux_buffer_mask()) ? std::max((poly.clipright - poly.clipleft) * (poly.clipbottom - poly.cliptop), 0) : 0;
+		hires_fastfill_counted(poly);
 		hires_fastfill(poly);
 		hires_gpu_drew(poly);
 		if (m_renderer->object_data().count() >= 4096)
@@ -2495,6 +2507,7 @@ u32 voodoo_1_device::reg_fastfill_w(u32 chipmask, u32 regnum, u32 data)
 		auto const fbzmode = poly.raster.fbzmode();
 		pixels = (fbzmode.rgb_buffer_mask() || fbzmode.aux_buffer_mask()) ? std::max((poly.clipright - poly.clipleft) * (poly.clipbottom - poly.cliptop), 0) : 0;
 		m_hires_target = target;
+		hires_fastfill_counted(poly);
 		hires_fastfill(poly);
 		m_hires_target = -1;
 		if (m_renderer->object_data().count() >= 4096)
@@ -3905,6 +3918,22 @@ void voodoo_1_device::hires_native_read()
 
 
 //-------------------------------------------------
+//  hires_fastfill_counted - a fast fill only the
+//  GPU draws: its pixels count out, as the native
+//  rasterizer counts those of the colour buffer
+//-------------------------------------------------
+
+void voodoo_1_device::hires_fastfill_counted(poly_data const &poly)
+{
+	if (!poly.raster.fbzmode().rgb_buffer_mask())
+		return;
+	u32 const pixels = std::max((poly.clipright - poly.clipleft) * (poly.clipbottom - poly.cliptop), 0);
+	if (!m_vk || !m_vk->count_fastfill(pixels))
+		m_reg.add(voodoo_regs::reg_fbiPixelsOut, pixels);
+}
+
+
+//-------------------------------------------------
 //  hires_gpu_drew - only the GPU drew a triangle
 //  or fast fill: the native memory of its buffers
 //  is stale (Banshee and later)
@@ -4134,6 +4163,8 @@ void voodoo_1_device::update_statistics(bool accumulate)
 
 void voodoo_1_device::reset_counters()
 {
+	if (m_vk)
+		m_vk->count_boundary();
 	update_statistics(false);
 	m_reg.write(voodoo_regs::reg_fbiPixelsIn, 0);
 	m_reg.write(voodoo_regs::reg_fbiChromaFail, 0);
