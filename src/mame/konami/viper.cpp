@@ -874,6 +874,180 @@ void p911_sensor_device::received(u8 data)
 	}
 }
 
+/*****************************************************************************
+
+    World Combat IR gun board (game C22)
+
+    Each rifle carries an IR sensor that sees the LEDs around the screen; the
+    gun board reports where the two rifles of a cabinet side point,
+    on UART B (odd parity), and holds CTS active while it is powered (the
+    game only transmits while CTS is active). The game sends one-byte
+    requests, bits 0-1 selecting the rifle; 0xe5 escapes (e5 e5 is a 0xe5).
+    Each reply is followed by the complement of its byte sum, a 0xe5 in the
+    reply or the sum being sent as e5 e5:
+      04          02 (board present)
+      0c, 14, 18  01
+      10          status | 1
+      08, 20      x1 y1 x2 y2 flags 75: where each rifle points (0-255,
+                  mapped onto the screen by the game's calibration), flags
+                  0x3f | 0x80 if rifle 1 points off the screen | 0x40 if
+                  rifle 2 does
+
+*****************************************************************************/
+
+class wcombat_gun_board_device : public viper_serial_board_device
+{
+public:
+	wcombat_gun_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock);
+
+	auto cts_handler() { return m_cts.bind(); }
+
+protected:
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
+
+	virtual void received(u8 data) override;
+
+private:
+	void request(u8 command);
+	void reply(u8 const *data, size_t length);
+
+	devcb_write_line m_cts;
+	required_ioport_array<4> m_aim;
+	bool m_escape = false;
+};
+
+} // anonymous namespace
+
+DEFINE_DEVICE_TYPE_PRIVATE(WCOMBAT_GUN_BOARD, wcombat_gun_board_device, wcombat_gun_board_device, "wcombat_gun_board", "World Combat IR gun board")
+
+namespace {
+
+wcombat_gun_board_device::wcombat_gun_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
+	: viper_serial_board_device(mconfig, WCOMBAT_GUN_BOARD, tag, owner, clock, 55)
+	, m_cts(*this)
+	, m_aim(*this, "AIM%u", 0U)
+{
+}
+
+static INPUT_PORTS_START( wcombat_gun_board )
+	PORT_START("AIM0")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(1)
+	PORT_START("AIM1")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(1)
+	PORT_START("AIM2")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
+	PORT_START("AIM3")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
+INPUT_PORTS_END
+
+ioport_constructor wcombat_gun_board_device::device_input_ports() const
+{
+	return INPUT_PORTS_NAME(wcombat_gun_board);
+}
+
+void wcombat_gun_board_device::device_start()
+{
+	viper_serial_board_device::device_start();
+	save_item(NAME(m_escape));
+}
+
+void wcombat_gun_board_device::device_reset()
+{
+	viper_serial_board_device::device_reset();
+	set_data_frame(1, 8, PARITY_ODD, STOP_BITS_1);
+	m_escape = false;
+	m_cts(0);
+}
+
+void wcombat_gun_board_device::received(u8 data)
+{
+	if (!m_escape && (data == 0xe5))
+	{
+		m_escape = true;
+		return;
+	}
+	if (m_escape && (data != 0xe5))
+		logerror("unknown escape %02x\n", data);
+	m_escape = false;
+	request(data);
+}
+
+void wcombat_gun_board_device::request(u8 command)
+{
+	int const gun = command & 3;
+	if (gun > 1)
+	{
+		logerror("request %02x for rifle %d\n", command, gun);
+		return;
+	}
+
+	switch (command & 0xfc)
+	{
+	case 0x04:
+		{
+			u8 const data[] = { 0x02 };
+			reply(data, 1);
+		}
+		break;
+
+	case 0x0c: case 0x14: case 0x18:
+		{
+			u8 const data[] = { 0x01 };
+			reply(data, 1);
+		}
+		break;
+
+	case 0x10:
+		{
+			u8 const data[] = { 0x01 };
+			reply(data, 1);
+		}
+		break;
+
+	case 0x08: case 0x20:
+		{
+			// a rifle pushed to the edge of its range points away from
+			// the screen (to reload)
+			u8 data[6] = { 0, 0, 0, 0, 0x3f, 0x75 };
+			for (int rifle = 0; rifle < 2; rifle++)
+			{
+				u8 const x = m_aim[rifle * 2]->read();
+				u8 const y = m_aim[rifle * 2 + 1]->read();
+				data[rifle * 2] = x;
+				data[rifle * 2 + 1] = y;
+				if ((x == 0x00) || (x == 0xff) || (y == 0x00) || (y == 0xff))
+					data[4] |= 0x80 >> rifle;
+			}
+			reply(data, 6);
+		}
+		break;
+
+	default:
+		logerror("unknown request %02x\n", command);
+		break;
+	}
+}
+
+void wcombat_gun_board_device::reply(u8 const *data, size_t length)
+{
+	std::vector<u8> frame;
+	u8 sum = 0;
+	for (size_t i = 0; i < length; i++)
+	{
+		if (data[i] == 0xe5)
+			frame.push_back(0xe5);
+		frame.push_back(data[i]);
+		sum += data[i];
+	}
+	u8 const check = ~sum;
+	if (check == 0xe5)
+		frame.push_back(0xe5);
+	frame.push_back(check);
+	send(frame.data(), frame.size());
+}
+
 } // anonymous namespace
 
 viper_voodoo3_pci_device::viper_voodoo3_pci_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
@@ -1002,7 +1176,8 @@ public:
 		m_rifle_x(*this, "RIFLE_X"),
 		m_rifle_y(*this, "RIFLE_Y"),
 		m_p911_sensor(*this, "sensor"),
-		m_p911_body(*this, "body_sensor")
+		m_p911_body(*this, "body_sensor"),
+		m_wcombat_gun(*this, "gun_board")
 	{
 	}
 
@@ -1011,6 +1186,7 @@ public:
 	void viper_omz(machine_config &config) ATTR_COLD;
 	void viper_fullbody(machine_config &config) ATTR_COLD;
 	template <u8 Region> void viper_p911(machine_config &config) ATTR_COLD;
+	void viper_wcombat(machine_config &config) ATTR_COLD;
 	template <u8 Region> void viper_p9112(machine_config &config) ATTR_COLD;
 
 	void init_viper() ATTR_COLD;
@@ -1064,7 +1240,7 @@ private:
 
 	void viper_map(address_map &map) ATTR_COLD;
 	void viper_ppp_map(address_map &map) ATTR_COLD;
-	void viper_p911_map(address_map &map) ATTR_COLD;
+	void viper_serial_boards_map(address_map &map) ATTR_COLD;
 	void omz3d_map(address_map &map) ATTR_COLD;
 
 	TIMER_CALLBACK_MEMBER(epic_global_timer_callback);
@@ -1208,9 +1384,10 @@ protected:
 	// settings the game gives it
 	optional_device<p911_sensor_device> m_p911_sensor;
 	optional_device<p911_body_sensor_device> m_p911_body;
+	optional_device<wcombat_gun_board_device> m_wcombat_gun;
 	u8 m_com_lcr[2]{};
 	u16 m_com_divisor[2]{};
-	void p911_duart_w(offs_t offset, u8 data);
+	void serial_boards_duart_w(offs_t offset, u8 data);
 	struct rifle_adc_state
 	{
 		u8 selected = 0;
@@ -2368,13 +2545,13 @@ void viper_state::viper_map(address_map &map)
 	map(0xfff00000, 0xfff3ffff).rom().region("user1", 0);       // Boot ROM
 }
 
-void viper_state::viper_p911_map(address_map &map)
+void viper_state::viper_serial_boards_map(address_map &map)
 {
 	viper_map(map);
-	map(0xffe00000, 0xffe0000f).w(FUNC(viper_state::p911_duart_w));
+	map(0xffe00000, 0xffe0000f).w(FUNC(viper_state::serial_boards_duart_w));
 }
 
-void viper_state::p911_duart_w(offs_t offset, u8 data)
+void viper_state::serial_boards_duart_w(offs_t offset, u8 data)
 {
 	// the divisor (DLAB set) and line control of each UART, for its board
 	int const chan = BIT(offset, 3);
@@ -2389,10 +2566,12 @@ void viper_state::p911_duart_w(offs_t offset, u8 data)
 		lcr = data;
 	if ((reg == 3) || (BIT(lcr, 7) && (reg <= 1)))
 	{
-		if (chan == 0)
+		if ((chan == 0) && m_p911_sensor)
 			m_p911_sensor->set_line(divisor, lcr);
-		else
+		if ((chan == 1) && m_p911_body)
 			m_p911_body->set_line(divisor, lcr);
+		if ((chan == 1) && m_wcombat_gun)
+			m_wcombat_gun->set_line(divisor, lcr);
 	}
 	m_duart_com->write(offset, data);
 }
@@ -3599,7 +3778,7 @@ template <u8 Region>
 void viper_state::viper_p911(machine_config &config)
 {
 	viper_fullbody(config);
-	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::viper_p911_map);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::viper_serial_boards_map);
 
 	// the sensor board talks to UART A
 	P911_SENSOR(config, m_p911_sensor, XTAL(19'660'800));
@@ -3615,6 +3794,19 @@ void viper_state::viper_p911(machine_config &config)
 	chan1.out_tx_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rxd_w));
 	m_p911_body->txd_handler().set(chan1, FUNC(ns16550_device::rx_w));
 	chan1.out_rts_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rts_w));
+}
+
+// one side of the cabinet: its IR gun board on UART B
+void viper_state::viper_wcombat(machine_config &config)
+{
+	viper(config);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::viper_serial_boards_map);
+
+	WCOMBAT_GUN_BOARD(config, m_wcombat_gun, XTAL(19'660'800));
+	ns16550_device &chan1 = *subdevice<ns16550_device>("duart_com:chan1");
+	chan1.out_tx_callback().set(m_wcombat_gun, FUNC(wcombat_gun_board_device::rxd_w));
+	m_wcombat_gun->txd_handler().set(chan1, FUNC(ns16550_device::rx_w));
+	m_wcombat_gun->cts_handler().set(chan1, FUNC(ns16550_device::cts_w));
 }
 
 // the sequel keeps the boards and adds the security dongle
@@ -4286,10 +4478,10 @@ GAME(2001, thrild2a,  thrild2,   viper,     gticlub2,   viper_state, init_viperc
 GAME(2001, thrild2c,  thrild2,   viper,     thrild2,    viper_state, init_vipercf,  ROT0,  "Konami", "Thrill Drive 2 (ver EAA)", MACHINE_NOT_WORKING)
 GAME(2002, tsurugi,   kviper,    viper,     tsurugi,    viper_state, init_vipercf,  ROT0,  "Konami", "Tsurugi (ver EAB)", MACHINE_NOT_WORKING)
 GAME(2002, tsurugij,  tsurugi,   viper,     tsurugi,    viper_state, init_vipercf,  ROT0,  "Konami", "Tsurugi (ver JAC)", MACHINE_NOT_WORKING)
-GAME(2002, wcombat,   kviper,    viper,     wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver AAD:B)", MACHINE_NOT_WORKING)
-GAME(2002, wcombatk,  wcombat,   viper,     wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver KBC:B)", MACHINE_NOT_WORKING)
+GAME(2002, wcombat,   kviper,    viper_wcombat, wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver AAD:B)", MACHINE_NOT_WORKING)
+GAME(2002, wcombatk,  wcombat,   viper_wcombat, wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver KBC:B)", MACHINE_NOT_WORKING)
 GAME(2002, wcombatu,  wcombat,   viper,     wcombat2p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat / Warzaid (ver UCD:B)", MACHINE_NOT_WORKING)
-GAME(2002, wcombatj,  wcombat,   viper,     wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver JAA)", MACHINE_NOT_WORKING)
+GAME(2002, wcombatj,  wcombat,   viper_wcombat, wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver JAA)", MACHINE_NOT_WORKING)
 GAME(2002, xtrial,    kviper,    viper,     xtrial,     viper_state, init_vipercf,  ROT0,  "Konami", "Xtrial Racing (ver JAB)", MACHINE_NOT_WORKING)
 
 GAME(2002, mfightc,   kviper,    viper,     mfightc,    viper_state, init_vipercf,  ROT0,  "Konami", "Mahjong Fight Club (ver JAD)", MACHINE_NOT_WORKING)
