@@ -553,7 +553,8 @@ DEFINE_DEVICE_TYPE(K056230_VIPER, k056230_viper_device, "k056230_viper", "Konami
 k056230_device::k056230_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock)
 	: device_t(mconfig, type, tag, owner, clock),
 	m_ram(*this, "lanc_ram", 0x2000U, ENDIANNESS_BIG),
-	m_irq_cb(*this)
+	m_irq_cb(*this),
+	m_peer(*this, finder_base::DUMMY_TAG)
 {
 }
 
@@ -567,9 +568,12 @@ void k056230_device::device_start()
 	m_tick_timer = timer_alloc(FUNC(k056230_device::tick_timer_callback), this);
 	m_tick_timer->adjust(attotime::never);
 
-	auto ctx = std::make_unique<context>(*this);
-	m_context = std::move(ctx);
-	m_context->start();
+	if (!m_peer)
+	{
+		auto ctx = std::make_unique<context>(*this);
+		m_context = std::move(ctx);
+		m_context->start();
+	}
 
 	// state saving
 	save_item(NAME(m_irq_enable));
@@ -593,7 +597,9 @@ void k056230_device::device_reset()
 	std::fill(std::begin(m_buffer), std::end(m_buffer), 0);
 
 	auto const &opts = mconfig().options();
-	m_context->reset(opts.comm_localhost(), opts.comm_localport(), opts.comm_remotehost(), opts.comm_remoteport());
+	if (m_context)
+		m_context->reset(opts.comm_localhost(), opts.comm_localport(), opts.comm_remotehost(), opts.comm_remoteport());
+	m_peer_rx.clear();
 
 	m_linkenable = false;
 	m_linkmaster = false;
@@ -610,8 +616,11 @@ void k056230_device::device_stop()
 {
 	m_tick_timer->adjust(attotime::never);
 
-	m_context->stop();
-	m_context.reset();
+	if (m_context)
+	{
+		m_context->stop();
+		m_context.reset();
+	}
 }
 
 void k056230_device::regs_map(address_map &map)
@@ -778,6 +787,9 @@ TIMER_CALLBACK_MEMBER(k056230_device::tick_timer_callback)
 
 void k056230_device::comm_tick()
 {
+	if (!m_context)
+		return;
+
 	m_context->check_sockets();
 
 	if (m_linkenable)
@@ -880,17 +892,32 @@ void k056230_device::send_frame(unsigned data_size)
 
 bool k056230_device::link_connected()
 {
+	if (m_peer)
+		return true;
 	return m_context->connected();
 }
 
 bool k056230_device::link_receive(u8 *buffer, unsigned size)
 {
+	if (m_peer)
+	{
+		if (m_peer_rx.size() < size)
+			return false;
+		std::copy_n(m_peer_rx.begin(), size, buffer);
+		m_peer_rx.erase(m_peer_rx.begin(), m_peer_rx.begin() + size);
+		return true;
+	}
 	unsigned const bytes_read = m_context->receive(buffer, size);
 	return (bytes_read != UINT_MAX) && (bytes_read == size);
 }
 
 void k056230_device::link_send(u8 *buffer, unsigned size)
 {
+	if (m_peer)
+	{
+		m_peer->m_peer_rx.insert(m_peer->m_peer_rx.end(), buffer, buffer + size);
+		return;
+	}
 	m_context->send(buffer, size);
 }
 
