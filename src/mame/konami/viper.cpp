@@ -394,6 +394,7 @@ The golf club acts like a LED gun. PCB power input is 12V.
 #include "bus/ata/hdd.h"
 #include "cpu/powerpc/ppc.h"
 #include "cpu/upd78k/upd78k4.h"
+#include "machine/adc083x.h"
 #include "machine/ds2430a.h"
 #include "machine/input_merger.h"
 #include "machine/ins8250.h"
@@ -1406,7 +1407,9 @@ public:
 		m_p911_sensor(*this, "sensor"),
 		m_p911_body(*this, "body_sensor"),
 		m_wcombat_gun(*this, "gun_board"),
-		m_wcombat_io(*this, "io_board")
+		m_wcombat_io(*this, "io_board"),
+		m_pad_adc(*this, "pad_adc"),
+		m_pads(*this, "PADS")
 	{
 	}
 
@@ -1416,6 +1419,7 @@ public:
 	void viper_fullbody(machine_config &config) ATTR_COLD;
 	template <u8 Region> void viper_p911(machine_config &config) ATTR_COLD;
 	void viper_wcombat(machine_config &config) ATTR_COLD;
+	void viper_boxing(machine_config &config) ATTR_COLD;
 	template <u8 Region> void viper_p9112(machine_config &config) ATTR_COLD;
 
 	void init_viper() ATTR_COLD;
@@ -1616,6 +1620,20 @@ protected:
 	optional_device<p911_body_sensor_device> m_p911_body;
 	optional_device<wcombat_gun_board_device> m_wcombat_gun;
 	optional_device<wcombat_io_board_device> m_wcombat_io;
+
+	// Boxing Mania: the punch and head pads through an ADC0838, bit-banged
+	// by the game at 0xffe28010 (bit 7 clock, 6 /CS, 5 data in) and
+	// 0xffe28018 (bit 7 data out)
+	optional_device<adc0838_device> m_pad_adc;
+	optional_ioport m_pads;
+	u8 m_pad_drive = 0;
+	double m_pad_level[4]{};
+	attotime m_pad_time;
+	void pad_adc_w(u8 data);
+	u8 pad_adc_r();
+	void pad_drive_w(u8 data);
+	double pad_adc_input(u8 input);
+	void boxing_map(address_map &map) ATTR_COLD;
 	u8 m_com_lcr[2]{};
 	u16 m_com_divisor[2]{};
 	void serial_boards_duart_w(offs_t offset, u8 data);
@@ -3193,7 +3211,13 @@ INPUT_PORTS_START( boxingm )
 	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_OTHER ) PORT_NAME("BodyPad R")
 	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_UNKNOWN ) // memory card check for boxingm (actually comms enable?)
 
-	// TODO: non-i2c analog ports
+	// the punch and head pads, read through the ADC0838
+	PORT_START("PADS")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("Punch Pad 1")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_BUTTON4 ) PORT_NAME("Punch Pad 2")
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_BUTTON5 ) PORT_NAME("Punch Pad 3")
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_BUTTON6 ) PORT_NAME("Punch Pad 4")
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_BUTTON7 ) PORT_NAME("Head Pad")
 INPUT_PORTS_END
 
 INPUT_PORTS_START( jpark3 )
@@ -4003,6 +4027,9 @@ void viper_board<Base>::board_start()
 
 	widescreen_start();
 
+	save_item(NAME(m_pad_drive));
+	save_item(NAME(m_pad_level));
+	save_item(NAME(m_pad_time));
 	save_item(NAME(m_cf_card_ide));
 	save_item(NAME(m_unk_serial_bit_w));
 	save_item(NAME(m_unk_serial_cmd));
@@ -4297,6 +4324,94 @@ void viper_board<Base>::viper_p911(machine_config &config)
 	m_p911_sensor->txd_handler().set(chan0, FUNC(ns16550_device::rx_w));
 
 	// the body sensor talks to UART B
+	P911_BODY_SENSOR(config, m_p911_body, XTAL(19'660'800));
+	ns16550_device &chan1 = *this->template subdevice<ns16550_device>("duart_com:chan1");
+	chan1.out_tx_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rxd_w));
+	m_p911_body->txd_handler().set(chan1, FUNC(ns16550_device::rx_w));
+	chan1.out_rts_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rts_w));
+}
+
+template <typename Base>
+void viper_board<Base>::boxing_map(address_map &map)
+{
+	viper_serial_boards_map(map);
+	map(0xffe28010, 0xffe28010).w(FUNC(viper_board::pad_adc_w));
+	map(0xffe28018, 0xffe28018).r(FUNC(viper_board::pad_adc_r));
+	map(0xffe20000, 0xffe20000).w(FUNC(viper_board::pad_drive_w));
+}
+
+// Boxing Mania: pad self test drive, two bits per punch pad (channel 4 + n in bits 2n,
+// 2n + 1).  The calibration writes 0x5f and wants every pad to read low,
+// then 0xf5 and wants each to read at least 60 higher: with bits 1 and 3
+// inverted (the two sides seem wired the other way round), 11 pulls the
+// pad's peak detector high, 01 low and 00 leaves it alone.
+template <typename Base>
+void viper_board<Base>::pad_drive_w(u8 data)
+{
+	m_pad_drive = data ^ 0x0a;
+}
+
+template <typename Base>
+void viper_board<Base>::pad_adc_w(u8 data)
+{
+	m_pad_adc->cs_write(BIT(data, 6));
+	m_pad_adc->di_write(BIT(data, 5));
+	m_pad_adc->clk_write(BIT(data, 7));
+}
+
+template <typename Base>
+u8 viper_board<Base>::pad_adc_r()
+{
+	return m_pad_adc->do_read() << 7;
+}
+
+template <typename Base>
+double viper_board<Base>::pad_adc_input(u8 input)
+{
+	// channels 4 to 7: the punch pads, a peak detector holding how hard
+	// the pad was hit (0 at rest, up to 0xc0) that leaks away; 3: the head
+	// pad, 0x80 at rest and lower when hit; 2: 0x80
+	if (input == ADC083X_VREF)
+		return 5.0;
+	u32 const pads = m_pads.read_safe(0);
+	double v = 0;
+	switch (input)
+	{
+	case ADC083X_CH2: v = 0x80; break;
+	case ADC083X_CH3: v = BIT(pads, 4) ? 0x20 : 0x80; break;
+	case ADC083X_CH4: case ADC083X_CH5: case ADC083X_CH6: case ADC083X_CH7:
+	{
+		// leak with a 0.1 s time constant since the last conversion
+		attotime const now = machine().time();
+		double const decay = exp(-(now - m_pad_time).as_double() / 0.1);
+		m_pad_time = now;
+		for (auto &l : m_pad_level)
+			l *= decay;
+
+		static const u8 button[4] = { 1, 0, 3, 2 };
+		for (int n = 0; n < 4; n++)
+		{
+			u8 const drive = (m_pad_drive >> (n * 2)) & 3;
+			if (drive == 3 || BIT(pads, button[n]))
+				m_pad_level[n] = 0xc0;
+			else if (drive == 1)
+				m_pad_level[n] = 0;
+		}
+		v = m_pad_level[input - ADC083X_CH4];
+		break;
+	}
+	default: break;
+	}
+	return v * 5.0 / 255.0;
+}
+
+template <typename Base>
+void viper_board<Base>::viper_boxing(machine_config &config)
+{
+	viper_fullbody(config);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_board::boxing_map);
+	ADC0838(config, m_pad_adc);
+	m_pad_adc->set_input_callback(FUNC(viper_board::pad_adc_input));
 	P911_BODY_SENSOR(config, m_p911_body, XTAL(19'660'800));
 	ns16550_device &chan1 = *this->template subdevice<ns16550_device>("duart_com:chan1");
 	chan1.out_tx_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rxd_w));
@@ -5006,7 +5121,7 @@ GAME(1999, kviper,    0,         viper,     viper,      viper_state, init_viper,
 GAME(2001, ppp2nd,    kviper,    viper_ppp, ppp2nd,     viper_state, init_viperhd,  ROT0,  "Konami", "ParaParaParadise 2nd Mix (JAA)", MACHINE_NOT_WORKING)
 GAME(2001, ppp2nda,   ppp2nd,    viper_ppp, ppp2nd,     viper_state, init_viperhd,  ROT0,  "Konami", "ParaParaParadise 2nd Mix (AAA)", MACHINE_NOT_WORKING)
 
-GAME(2001, boxingm,   kviper,    viper,     boxingm,    viper_state, init_vipercf,  ROT0,  "Konami", "Boxing Mania: Ashita no Joe (ver JAA)", MACHINE_NOT_WORKING)
+GAME(2001, boxingm,   kviper,    viper_boxing, boxingm,    viper_state, init_vipercf,  ROT0,  "Konami", "Boxing Mania: Ashita no Joe (ver JAA)", MACHINE_NOT_WORKING)
 GAME(2000, code1d,    kviper,    viper,     code1d,     viper_state, init_vipercf,  ROT0,  "Konami", "Code One Dispatch Ver 1.21 (ver UAD)", MACHINE_NOT_WORKING)
 GAME(2000, code1db,   code1d,    viper,     code1d,     viper_state, init_vipercf,  ROT0,  "Konami", "Code One Dispatch Ver 1.16 (ver UAB)", MACHINE_NOT_WORKING)
 GAME(2000, gticlub2,  kviper,    viper,     gticlub2,   viper_state, init_vipercf,  ROT0,  "Konami", "GTI Club: Corso Italiano (ver JAB)", MACHINE_NOT_WORKING)
@@ -5014,7 +5129,7 @@ GAME(2000, gticlub2ea,gticlub2,  viper,     gticlub2ea, viper_state, init_viperc
 GAME(2001, jpark3,    kviper,    viper,     jpark3,     viper_state, init_vipercf,  ROT0,  "Konami", "Jurassic Park III (ver EBC)", MACHINE_NOT_WORKING)
 GAME(2001, jpark3u,   jpark3,    viper,     jpark3,     viper_state, init_vipercf,  ROT0,  "Konami", "Jurassic Park III (ver UBC)", MACHINE_NOT_WORKING)
 GAME(2001, mocapglf,  kviper,    viper_omz, mocapglf,   viper_subscreen_state, init_vipercf,  ROT90, "Konami", "Mocap Golf (ver EAA:B)", MACHINE_NOT_WORKING)
-GAME(2001, mocapb,    kviper,    viper_fullbody, mocapb,     viper_state, init_vipercf,  ROT90, "Konami", "Mocap Boxing (ver AAB)", MACHINE_NOT_WORKING)
+GAME(2001, mocapb,    kviper,    viper_boxing, mocapb,     viper_state, init_vipercf,  ROT90, "Konami", "Mocap Boxing (ver AAB)", MACHINE_NOT_WORKING)
 GAME(2001, mocapbj,   mocapb,    viper_fullbody, mocapb,     viper_state, init_vipercf,  ROT90, "Konami", "Mocap Boxing (ver JAA)", MACHINE_NOT_WORKING)
 GAME(2000, p911,      kviper,    viper_p911<3>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAE)", MACHINE_NOT_WORKING)
 GAME(2000, p911k,     p911,      viper_p911<4>,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAE)", MACHINE_NOT_WORKING)
