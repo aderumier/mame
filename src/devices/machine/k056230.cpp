@@ -787,15 +787,16 @@ TIMER_CALLBACK_MEMBER(k056230_device::tick_timer_callback)
 
 void k056230_device::comm_tick()
 {
-	if (!m_context)
+	if (!m_context && !m_peer)
 		return;
 
-	m_context->check_sockets();
+	if (m_context)
+		m_context->check_sockets();
 
 	if (m_linkenable)
 	{
 		// if both sockets are there check ring
-		if (m_context->connected())
+		if (link_connected())
 		{
 			unsigned frame_size = 1 << (5 + m_linksize);
 			unsigned data_size = frame_size + 1;
@@ -871,6 +872,9 @@ void k056230_device::comm_send(u8 idx, unsigned frame_size, unsigned data_size)
 
 unsigned k056230_device::read_frame(unsigned data_size)
 {
+	if (m_peer)
+		return link_receive(&m_buffer[0], data_size) ? data_size : 0;
+
 	unsigned bytes_read = m_context->receive(&m_buffer[0], data_size);
 	if (bytes_read == UINT_MAX)
 	{
@@ -882,6 +886,12 @@ unsigned k056230_device::read_frame(unsigned data_size)
 
 void k056230_device::send_frame(unsigned data_size)
 {
+	if (m_peer)
+	{
+		link_send(&m_buffer[0], data_size);
+		return;
+	}
+
 	unsigned bytes_sent = m_context->send(&m_buffer[0], data_size);
 	if (bytes_sent == UINT_MAX)
 	{
