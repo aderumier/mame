@@ -3120,6 +3120,8 @@ static INPUT_PORTS_START( viper )
 	PORT_BIT( 0xffff, IP_ACTIVE_HIGH, IPT_UNUSED )
 INPUT_PORTS_END
 
+// A blank NVRAM stops at boot with E150 BACKUPRAM UNFORMAT: going through
+// the test menu once (test switch, then GAME MODE) formats it.
 INPUT_PORTS_START( ppp2nd )
 	PORT_INCLUDE( viper )
 
