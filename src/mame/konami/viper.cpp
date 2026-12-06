@@ -1225,6 +1225,153 @@ void wcombat_io_board_device::reply(u8 const *data, size_t length)
 	send(frame.data(), frame.size());
 }
 
+/*****************************************************************************
+
+    Mahjong Fight Club cabinet I/O board (game C09), WIP
+
+    The cabinets are touch terminals of a center monitor (the mahjong
+    server).  UART B (RS-485, divisor 18, 8N1) goes to the cabinet's I/O
+    board MCU, which relays to the center; the game only transmits while
+    CTS is active.  Same bus as the World Combat I/O board: "aa aa aa 55"
+    syncs and "aa aa 00 00" resets (sent back by the node), then frames
+      aa bus node cmd len data[len] sum
+    (sum of bus to the last data byte), the reply being a frame of the same
+    form, 0xe5 sent as e5 e5.  Bus 0xaa is the board's loader (02 16-byte
+    version, 03 status, 04 firmware upload, ff resend the last reply),
+    bus 0x00 its commands (30, 32 n acknowledged with n, 36, 38 with 21
+    bytes, likely a message to the center, 40, 47 lamps, 12, 14, 18, 1e).
+    TODO: the commands' replies and the center protocol behind them; the
+    game still waits for the center monitor.  The touchscreen (Elo SmartSet)
+    on UART A is not emulated either.
+
+*****************************************************************************/
+
+class mfightc_center_device : public viper_serial_board_device
+{
+public:
+	mfightc_center_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
+
+	auto cts_handler() { return m_cts.bind(); }
+
+protected:
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+
+	virtual void received(u8 data) override;
+
+private:
+	void request();
+	void reply(u8 const *data, size_t length);
+	TIMER_CALLBACK_MEMBER(reply_now);
+
+	devcb_write_line m_cts;
+	emu_timer *m_reply_timer = nullptr;
+	std::vector<u8> m_frame;
+	std::vector<u8> m_reply;
+};
+
+} // anonymous namespace
+
+DEFINE_DEVICE_TYPE_PRIVATE(MFIGHTC_CENTER, mfightc_center_device, mfightc_center_device, "mfightc_center", "Mahjong Fight Club I/O board")
+
+namespace {
+
+mfightc_center_device::mfightc_center_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
+	: viper_serial_board_device(mconfig, MFIGHTC_CENTER, tag, owner, clock, 18)
+	, m_cts(*this)
+{
+}
+
+void mfightc_center_device::device_start()
+{
+	viper_serial_board_device::device_start();
+	m_reply_timer = timer_alloc(FUNC(mfightc_center_device::reply_now), this);
+	save_item(NAME(m_frame));
+	save_item(NAME(m_reply));
+}
+
+TIMER_CALLBACK_MEMBER(mfightc_center_device::reply_now)
+{
+	send(m_reply.data(), m_reply.size());
+	m_reply.clear();
+}
+
+void mfightc_center_device::device_reset()
+{
+	viper_serial_board_device::device_reset();
+	m_cts(0);
+}
+
+void mfightc_center_device::received(u8 data)
+{
+	if (!line_is_default())
+		return;
+
+	if (m_frame.empty() && (data != 0xaa))
+		return;
+	m_frame.push_back(data);
+	if (m_frame.size() == 4)
+	{
+		// sync and reset: the node sends them back
+		bool const sync = (m_frame[1] == 0xaa) && (m_frame[2] == 0xaa) && (m_frame[3] == 0x55);
+		bool const reset = (m_frame[1] == 0xaa) && (m_frame[2] == 0x00) && (m_frame[3] == 0x00);
+		if (sync || reset)
+		{
+			send(m_frame.data(), m_frame.size());
+			m_frame.clear();
+		}
+	}
+	else if ((m_frame.size() > 5) && (m_frame.size() == 6 + size_t(m_frame[4])))
+	{
+		request();
+		m_frame.clear();
+	}
+	else if (m_frame.size() > 0x200)
+		m_frame.clear();
+}
+
+void mfightc_center_device::request()
+{
+	u8 const bus = m_frame[1], node = m_frame[2], cmd = m_frame[3];
+	static u8 const zero[16] = {};
+	if (bus == 0xaa)
+	{
+		switch (cmd)
+		{
+		case 0xfe: reply(zero, 0); break;               // broadcast
+		case 0xff: reply(zero, 0); break;               // resend the last reply (TODO)
+		case 0x02: reply(zero, 16); break;              // version
+		default: reply(zero, 1); break;                 // status
+		}
+	}
+	else if (cmd == 0x30)
+		reply(zero, 0);
+	else if (m_frame[4] == 1)
+		reply(&m_frame[5], 1);              // acknowledges with its parameter
+	else
+		reply(zero, 1);
+	(void)node;
+}
+
+void mfightc_center_device::reply(u8 const *data, size_t length)
+{
+	std::vector<u8> raw = { 0xaa, m_frame[1], m_frame[2], m_frame[3], u8(length) };
+	raw.insert(raw.end(), data, data + length);
+	u8 sum = 0;
+	for (size_t i = 1; i < raw.size(); i++)
+		sum += raw[i];
+	raw.push_back(sum);
+	std::vector<u8> frame;
+	for (size_t i = 0; i < raw.size(); i++)
+	{
+		if ((i > 0) && (raw[i] == 0xe5))
+			frame.push_back(0xe5);
+		frame.push_back(raw[i]);
+	}
+	m_reply = frame;
+	m_reply_timer->adjust(attotime::from_usec(200));
+}
+
 } // anonymous namespace
 
 viper_voodoo3_pci_device::viper_voodoo3_pci_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
@@ -1409,6 +1556,7 @@ public:
 		m_p911_body(*this, "body_sensor"),
 		m_wcombat_gun(*this, "gun_board"),
 		m_wcombat_io(*this, "io_board"),
+		m_mfightc_center(*this, "center"),
 		m_pad_adc(*this, "pad_adc"),
 		m_pads(*this, "PADS")
 	{
@@ -1421,6 +1569,7 @@ public:
 	template <u8 Region> void viper_p911(machine_config &config) ATTR_COLD;
 	void viper_wcombat(machine_config &config) ATTR_COLD;
 	void viper_boxing(machine_config &config) ATTR_COLD;
+	void viper_mfightc(machine_config &config) ATTR_COLD;
 	template <u8 Region> void viper_p9112(machine_config &config) ATTR_COLD;
 
 	void init_viper() ATTR_COLD;
@@ -1622,6 +1771,7 @@ protected:
 	optional_device<p911_body_sensor_device> m_p911_body;
 	optional_device<wcombat_gun_board_device> m_wcombat_gun;
 	optional_device<wcombat_io_board_device> m_wcombat_io;
+	optional_device<mfightc_center_device> m_mfightc_center;
 
 	// Boxing Mania: the punch and head pads through an ADC0838, bit-banged
 	// by the game at 0xffe28010 (bit 7 clock, 6 /CS, 5 data in) and
@@ -2974,6 +3124,8 @@ void viper_board<Base>::serial_boards_duart_w(offs_t offset, u8 data)
 			m_wcombat_gun->set_line(divisor, lcr);
 		if ((chan == 1) && m_wcombat_io)
 			m_wcombat_io->set_line(divisor, lcr);
+		if ((chan == 1) && m_mfightc_center)
+			m_mfightc_center->set_line(divisor, lcr);
 	}
 	m_duart_com->write(offset, data);
 }
@@ -4365,6 +4517,19 @@ void viper_board<Base>::viper_p911(machine_config &config)
 }
 
 template <typename Base>
+void viper_board<Base>::viper_mfightc(machine_config &config)
+{
+	viper(config);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_board::viper_serial_boards_map);
+
+	MFIGHTC_CENTER(config, m_mfightc_center, XTAL(19'660'800));
+	ns16550_device &chan1 = *this->template subdevice<ns16550_device>("duart_com:chan1");
+	chan1.out_tx_callback().set(m_mfightc_center, FUNC(mfightc_center_device::rxd_w));
+	m_mfightc_center->txd_handler().set(chan1, FUNC(ns16550_device::rx_w));
+	m_mfightc_center->cts_handler().set(chan1, FUNC(ns16550_device::cts_w));
+}
+
+template <typename Base>
 void viper_board<Base>::boxing_map(address_map &map)
 {
 	viper_serial_boards_map(map);
@@ -5190,5 +5355,5 @@ GAME(2002, wcombatl,  wcombat,   wcombat_link, wcombat_link, viper_link_state, e
 GAME(2002, wcombatj,  wcombat,   viper_wcombat, wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver JAA)", MACHINE_NOT_WORKING)
 GAME(2002, xtrial,    kviper,    viper,     xtrial,     viper_state, init_vipercf,  ROT0,  "Konami", "Xtrial Racing (ver JAB)", MACHINE_NOT_WORKING)
 
-GAME(2002, mfightc,   kviper,    viper,     mfightc,    viper_state, init_vipercf,  ROT0,  "Konami", "Mahjong Fight Club (ver JAD)", MACHINE_NOT_WORKING)
-GAME(2002, mfightcc,  mfightc,   viper,     mfightc,    viper_state, init_vipercf,  ROT0,  "Konami", "Mahjong Fight Club (ver JAC)", MACHINE_NOT_WORKING)
+GAME(2002, mfightc,   kviper,    viper_mfightc, mfightc,   viper_state, init_vipercf,  ROT0,  "Konami", "Mahjong Fight Club (ver JAD)", MACHINE_NOT_WORKING)
+GAME(2002, mfightcc,  mfightc,   viper_mfightc, mfightc,   viper_state, init_vipercf,  ROT0,  "Konami", "Mahjong Fight Club (ver JAC)", MACHINE_NOT_WORKING)
