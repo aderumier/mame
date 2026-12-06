@@ -1056,8 +1056,10 @@ void wcombat_gun_board_device::reply(u8 const *data, size_t length)
       02          16 bytes: the firmware version; the game uploads its own
                   firmware (command 04) when they differ from its copy
       47          lamps (payload 1 byte), no data
-      49          16 bytes of inputs
-    TODO: what the 0x49 inputs and 0x47 lamps are, the firmware upload
+      49          16 bytes of inputs: 12-14 the rifles' option buttons,
+                  shoulder and grip sensors (start buttons and triggers are
+                  on the left board's inputs)
+    TODO: inputs 0-11 and 15, what the 0x47 lamps are, the firmware upload
 
 *****************************************************************************/
 
@@ -1076,6 +1078,7 @@ private:
 	void request();
 	void reply(u8 const *data, size_t length);
 
+	optional_ioport m_buttons;
 	std::vector<u8> m_frame;
 };
 
@@ -1087,6 +1090,7 @@ namespace {
 
 wcombat_io_board_device::wcombat_io_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
 	: viper_serial_board_device(mconfig, WCOMBAT_IO_BOARD, tag, owner, clock, 18)
+	, m_buttons(*this, "^IOB") // on the main board so they belong to players 1 to 4
 {
 }
 
@@ -1160,7 +1164,13 @@ void wcombat_io_board_device::request()
 
 	case 0x49:
 		{
-			u8 const data[16] = { };
+			// bytes 12 to 14: rifle option buttons, shoulder and "sense"
+			// sensors, active low, bit 3 for player 1 to bit 0 for player 4
+			u32 const buttons = m_buttons.read_safe(0xffffff);
+			u8 data[16] = { };
+			data[12] = buttons;
+			data[13] = buttons >> 8;
+			data[14] = buttons >> 16;
 			reply(data, sizeof(data));
 		}
 		break;
@@ -3143,6 +3153,26 @@ INPUT_PORTS_START( wcombat4p )
 	PORT_MODIFY("IN5")
 	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_START4 )
 	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_START3 )
+	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_NAME("P4 Gun Trigger") PORT_PLAYER(4)
+	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_NAME("P3 Gun Trigger") PORT_PLAYER(3)
+
+	// the rifles' other switches, read through the I/O board of the right board
+	PORT_START("IOB")
+	PORT_BIT( 0x000001, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_NAME("P4 Gun Option") PORT_PLAYER(4)
+	PORT_BIT( 0x000002, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_NAME("P3 Gun Option") PORT_PLAYER(3)
+	PORT_BIT( 0x000004, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_NAME("P2 Gun Option") PORT_PLAYER(2)
+	PORT_BIT( 0x000008, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_NAME("P1 Gun Option") PORT_PLAYER(1)
+	PORT_BIT( 0x0000f0, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_BIT( 0x000100, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_NAME("P4 Gun Shoulder Sensor") PORT_PLAYER(4)
+	PORT_BIT( 0x000200, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_NAME("P3 Gun Shoulder Sensor") PORT_PLAYER(3)
+	PORT_BIT( 0x000400, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_NAME("P2 Gun Shoulder Sensor") PORT_PLAYER(2)
+	PORT_BIT( 0x000800, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_NAME("P1 Gun Shoulder Sensor") PORT_PLAYER(1)
+	PORT_BIT( 0x00f000, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_BIT( 0x010000, IP_ACTIVE_LOW, IPT_BUTTON4 ) PORT_NAME("P4 Gun Sense") PORT_PLAYER(4)
+	PORT_BIT( 0x020000, IP_ACTIVE_LOW, IPT_BUTTON4 ) PORT_NAME("P3 Gun Sense") PORT_PLAYER(3)
+	PORT_BIT( 0x040000, IP_ACTIVE_LOW, IPT_BUTTON4 ) PORT_NAME("P2 Gun Sense") PORT_PLAYER(2)
+	PORT_BIT( 0x080000, IP_ACTIVE_LOW, IPT_BUTTON4 ) PORT_NAME("P1 Gun Sense") PORT_PLAYER(1)
+	PORT_BIT( 0xf00000, IP_ACTIVE_LOW, IPT_UNUSED )
 
 	// IR rifles, reported by the gun board on the second UART
 	PORT_START("AIM0")
