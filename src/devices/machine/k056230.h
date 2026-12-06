@@ -40,6 +40,11 @@ protected:
 	int m_irq_state;
 	u8 m_status;
 
+	// raw access to the network link for subclasses with their own framing
+	bool link_connected();
+	bool link_receive(u8 *buffer, unsigned size);
+	void link_send(u8 *buffer, unsigned size);
+
 private:
 	emu_timer *m_tick_timer;
 
@@ -74,11 +79,26 @@ public:
 	virtual void regs_map(address_map &map) override ATTR_COLD;
 
 protected:
+	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 
 private:
+	static constexpr unsigned MAX_PAYLOAD = 0x400;
+
+	TIMER_CALLBACK_MEMBER(link_tick);
+
+	unsigned payload_size() const { return 16U << ((m_control >> 4) & 7); }
+	void update_irq();
+	void receive_frame(u8 slot);
+
+	emu_timer *m_link_timer;
+	u8 m_mode;
 	u8 m_control;
-	u8 m_unk[2];
+	u8 m_irq_on;
+	u8 m_received;
+	bool m_pending;
+	bool m_send;
+	u8 m_frame[2 + MAX_PAYLOAD];
 };
 
 // device type definition
