@@ -80,7 +80,7 @@ jobs:
           USE_SYSTEM_LIB_ZLIB=1 USE_SYSTEM_LIB_JPEG=1 USE_SYSTEM_LIB_FLAC=1 USE_SYSTEM_LIB_SQLITE3=1 USE_SYSTEM_LIB_EXPAT=1 \
           OPENMP=1 SDL_INSTALL_ROOT="$STAGING/usr" USE_LIBSDL=1 \
           PYTHON_EXECUTABLE=/usr/bin/python3 USE_QTDEBUG=0 DEBUG=0 IGNORE_GIT=1 REGENIE=1 \
-          ARCHOPTS="-I$TTF/include" LDOPTS="-L$TTF/lib -lasound -lfontconfig" SYMBOLS=0 STRIP_SYMBOLS=1
+          ARCHOPTS="-I$TTF/include -I$STAGING/usr/include/SDL2" LDOPTS="-L$TTF/lib -lasound -lfontconfig" SYMBOLS=0 STRIP_SYMBOLS=1
     - name: Validate
       # with Batocera's own loader and libraries (glibc 2.40, FLAC 14...)
       run: |
