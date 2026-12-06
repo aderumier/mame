@@ -421,6 +421,8 @@ The golf club acts like a LED gun. PCB power input is 12V.
 
 #include "logmacro.h"
 
+#include "wcombatl.lh"
+
 #define LOGI2C(...)     LOGMASKED(LOG_I2C,     __VA_ARGS__)
 #define LOGIRQ(...)     LOGMASKED(LOG_IRQ,     __VA_ARGS__)
 #define LOGTIMER(...)   LOGMASKED(LOG_TIMER,   __VA_ARGS__)
@@ -1005,7 +1007,17 @@ void wcombat_gun_board_device::request(u8 command)
 			u8 data[6] = { 0, 0, 0, 0, 0x3f, 0x75 };
 			for (int rifle = 0; rifle < 2; rifle++)
 			{
-				u8 const x = m_aim[board * 4 + rifle * 2]->read();
+				// a lightgun spanning both screens of a linked cabinet
+				// (0-511): each board's players aim at its own screen
+				ioport_port &xport = *m_aim[board * 4 + rifle * 2];
+				int x = xport.read();
+				if (xport.fields().first()->maxval() > 0xff)
+				{
+					if (board == 0)
+						x = std::min(x, 0xff);
+					else
+						x = (x >= 0x100) ? (x - 0x100) : 0x00;
+				}
 				u8 const y = m_aim[board * 4 + rifle * 2 + 1]->read();
 				data[rifle * 2] = x;
 				data[rifle * 2 + 1] = y;
@@ -1073,6 +1085,9 @@ protected:
 	virtual void device_reset() override ATTR_COLD;
 
 	virtual void received(u8 data) override;
+
+public:
+	void set_buttons_tag(const char *tag) { m_buttons.set_tag(tag); }
 
 private:
 	void request();
@@ -1310,11 +1325,63 @@ void viper_voodoo3_pci_device::reg_w(offs_t offset, uint32_t data)
 
 namespace {
 
-class viper_state : public driver_device
+// the board runs as the whole machine (viper_state, most games) or as a
+// device (the two boards of a World Combat linked cabinet)
+class viper_driver_base : public driver_device
+{
+protected:
+	viper_driver_base(const machine_config &mconfig, device_type type, const char *tag)
+		: driver_device(mconfig, type, tag)
+	{
+	}
+
+	virtual void board_start() = 0;
+	virtual void board_reset() = 0;
+
+	virtual void machine_start() override ATTR_COLD { board_start(); }
+	virtual void machine_reset() override ATTR_COLD { board_reset(); }
+};
+
+class viper_device_base : public device_t
+{
+protected:
+	viper_device_base(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock)
+		: device_t(mconfig, type, tag, owner, clock)
+	{
+	}
+
+	virtual void board_init() = 0;
+	virtual void board_start() = 0;
+	virtual void board_reset() = 0;
+
+	virtual void device_start() override ATTR_COLD
+	{
+		// like a driver, start once the rest of the board has
+		for (device_t &test : device_enumerator(*this))
+			if ((&test != this) && !test.started())
+				throw device_missing_dependencies();
+		board_init();
+		board_start();
+	}
+
+	virtual void device_reset_after_children() override { board_reset(); }
+};
+
+template <typename Base>
+class viper_board : public Base
 {
 public:
-	viper_state(const machine_config &mconfig, device_type type, const char *tag)
-		: driver_device(mconfig, type, tag),
+	using Base::machine;
+	using Base::logerror;
+	using Base::subdevice;
+	using Base::memregion;
+	using Base::save_item;
+	using Base::timer_alloc;
+	using Base::tag;
+
+	template <typename... T>
+	viper_board(T &&... args)
+		: Base(std::forward<T>(args)...),
 		m_voodoo(*this, "voodoo"),
 		m_maincpu(*this, "maincpu"),
 		m_screen(*this, "screen"),
@@ -1352,13 +1419,13 @@ public:
 	int ds2430_combined_r();
 
 protected:
-	virtual void machine_start() override ATTR_COLD;
-	virtual void machine_reset() override ATTR_COLD;
+	virtual void board_start() override ATTR_COLD;
+	virtual void board_reset() override ATTR_COLD;
 
 	virtual uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
 	required_device<voodoo_3_device> m_voodoo;
-private:
+
 	void mpc8240_soc_map(address_map &map) ATTR_COLD;
 
 	void unk2_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
@@ -1531,6 +1598,8 @@ protected:
 	void serial_boards_duart_w(offs_t offset, u8 data);
 };
 
+using viper_state = viper_board<viper_driver_base>;
+
 class viper_subscreen_state : public viper_state
 {
 public:
@@ -1546,7 +1615,89 @@ private:
 	std::unique_ptr<bitmap_rgb32> m_ttl_buf;
 };
 
-uint32_t viper_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
+
+// a Viper board as a device, for machines made of several boards
+class viper_board_device : public viper_board<viper_device_base>
+{
+public:
+	using config_func = void (viper_board<viper_device_base>::*)(machine_config &);
+	using init_func = void (viper_board<viper_device_base>::*)();
+
+	// the machine configuration, game init and inputs of the board, the
+	// LANC it is linked to instead of the network, and (World Combat) the
+	// rifle buttons its I/O board reads, if they are on another board
+	viper_board_device(const machine_config &mconfig, const char *tag, device_t *owner,
+			config_func config, init_func init, ioport_constructor ports,
+			const char *lanc_peer = nullptr, const char *io_buttons = nullptr);
+	viper_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
+
+protected:
+	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD { return m_ports; }
+	virtual void board_init() override ATTR_COLD { (this->*m_init)(); }
+
+private:
+	config_func m_config = nullptr;
+	init_func m_init = nullptr;
+	ioport_constructor m_ports = nullptr;
+	const char *m_lanc_peer = nullptr;
+	const char *m_io_buttons = nullptr;
+};
+
+} // anonymous namespace
+
+DEFINE_DEVICE_TYPE_PRIVATE(VIPER_BOARD, viper_board_device, viper_board_device, "viper_board", "Konami Viper board")
+
+namespace {
+
+viper_board_device::viper_board_device(const machine_config &mconfig, const char *tag, device_t *owner,
+		config_func config, init_func init, ioport_constructor ports, const char *lanc_peer, const char *io_buttons)
+	: viper_board(mconfig, VIPER_BOARD, tag, owner, 0)
+{
+	m_config = config;
+	m_init = init;
+	m_ports = ports;
+	m_lanc_peer = lanc_peer;
+	m_io_buttons = io_buttons;
+}
+
+viper_board_device::viper_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
+	: viper_board(mconfig, VIPER_BOARD, tag, owner, clock)
+{
+	// a bare board (device validation)
+	m_config = &viper_board_device::viper;
+	m_init = &viper_board_device::init_viper;
+}
+
+void viper_board_device::device_add_mconfig(machine_config &config)
+{
+	(this->*m_config)(config);
+	if (m_lanc_peer)
+		m_lanc->set_peer(m_lanc_peer);
+	if (m_io_buttons && m_wcombat_io)
+		m_wcombat_io->set_buttons_tag(m_io_buttons);
+}
+
+
+// World Combat linked cabinet: two boards, each with its screen and pair of
+// players, joined by their LANCs (the GMC22-PWB(L) board) in one machine
+class viper_link_state : public driver_device
+{
+public:
+	viper_link_state(const machine_config &mconfig, device_type type, const char *tag)
+		: driver_device(mconfig, type, tag)
+		, m_board(*this, { "lboard", "rboard" })
+	{
+	}
+
+	void wcombat_link(machine_config &config) ATTR_COLD;
+
+private:
+	required_device_array<viper_board_device, 2> m_board;
+};
+
+template <typename Base>
+uint32_t viper_board<Base>::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
 	return m_voodoo->update(bitmap, cliprect) ? 0 : UPDATE_HAS_NOT_CHANGED;
 }
@@ -1619,7 +1770,8 @@ static inline void write64be_with_32sle_device_handler(write32s_delegate handler
 // most if not all games in the driver sets fdr = 0x27 = 512, dffsr = 0x21
 #define I2C_TIMER_FREQ (SDRAM_CLOCK / 512) / 10
 
-uint8_t viper_state::i2cdr_r(offs_t offset)
+template <typename Base>
+uint8_t viper_board<Base>::i2cdr_r(offs_t offset)
 {
 	u8 res = 0;
 	if (m_i2c.cr & 0x80 && !machine().side_effects_disabled())     // only do anything if the I2C module is enabled
@@ -1696,7 +1848,8 @@ uint8_t viper_state::i2cdr_r(offs_t offset)
 	return res;
 }
 
-void viper_state::i2cdr_w(offs_t offset, uint8_t data)
+template <typename Base>
+void viper_board<Base>::i2cdr_w(offs_t offset, uint8_t data)
 {
 	if (m_i2c.cr & 0x80)     // only do anything if the I2C module is enabled
 	{
@@ -1723,7 +1876,8 @@ void viper_state::i2cdr_w(offs_t offset, uint8_t data)
 	}
 }
 
-TIMER_CALLBACK_MEMBER(viper_state::i2c_timer_callback)
+template <typename Base>
+TIMER_CALLBACK_MEMBER(viper_board<Base>::i2c_timer_callback)
 {
 	// set transfer complete in status register
 	m_i2c.sr |= 0x80;
@@ -1745,7 +1899,8 @@ TIMER_CALLBACK_MEMBER(viper_state::i2c_timer_callback)
 // NOTE: not everything is "EPIC" but rather is space from the SoC that includes the EPIC.
 // Also a subset of I2O/DMAC/ATU/data path diags are mappable thru a 0x1000 window PCSRBAR,
 // while this full range thru EUMBBAR.
-void viper_state::mpc8240_soc_map(address_map &map)
+template <typename Base>
+void viper_board<Base>::mpc8240_soc_map(address_map &map)
 {
 //  map(0x00000, 0x00fff) I2O
 //  map(0x01000, 0x01fff) DMAC
@@ -1805,7 +1960,7 @@ void viper_state::mpc8240_soc_map(address_map &map)
 			LOGI2C("I2CSR %02x\n", data);
 		})
 	);
-	map(0x03010, 0x03010).rw(FUNC(viper_state::i2cdr_r), FUNC(viper_state::i2cdr_w));
+	map(0x03010, 0x03010).rw(FUNC(viper_board::i2cdr_r), FUNC(viper_board::i2cdr_w));
 //  map(0x04000, 0x3ffff) <reserved>
 
 //  map(0x40000, 0x7ffff) EPIC
@@ -1993,7 +2148,8 @@ void viper_state::mpc8240_soc_map(address_map &map)
 //  map(0xff04d, 0xfffff) <reserved>
 }
 
-TIMER_CALLBACK_MEMBER(viper_state::epic_global_timer_callback)
+template <typename Base>
+TIMER_CALLBACK_MEMBER(viper_board<Base>::epic_global_timer_callback)
 {
 	int timer_num = param;
 
@@ -2013,7 +2169,8 @@ TIMER_CALLBACK_MEMBER(viper_state::epic_global_timer_callback)
 }
 
 
-void viper_state::epic_update_interrupts()
+template <typename Base>
+void viper_board<Base>::epic_update_interrupts()
 {
 	int irq = -1;
 	int priority = -1;
@@ -2059,22 +2216,25 @@ void viper_state::epic_update_interrupts()
 	}
 }
 
-void viper_state::mpc8240_interrupt(int irq)
+template <typename Base>
+void viper_board<Base>::mpc8240_interrupt(int irq)
 {
 	m_epic.irq[irq].pending = 1;
 	epic_update_interrupts();
 }
 
-void viper_state::mpc8240_epic_init()
+template <typename Base>
+void viper_board<Base>::mpc8240_epic_init()
 {
 	m_epic = MPC8240_EPIC();
-	m_epic.global_timer[0].timer = timer_alloc(FUNC(viper_state::epic_global_timer_callback), this);
-	m_epic.global_timer[1].timer = timer_alloc(FUNC(viper_state::epic_global_timer_callback), this);
-	m_epic.global_timer[2].timer = timer_alloc(FUNC(viper_state::epic_global_timer_callback), this);
-	m_epic.global_timer[3].timer = timer_alloc(FUNC(viper_state::epic_global_timer_callback), this);
+	m_epic.global_timer[0].timer = timer_alloc(FUNC(viper_board::epic_global_timer_callback), this);
+	m_epic.global_timer[1].timer = timer_alloc(FUNC(viper_board::epic_global_timer_callback), this);
+	m_epic.global_timer[2].timer = timer_alloc(FUNC(viper_board::epic_global_timer_callback), this);
+	m_epic.global_timer[3].timer = timer_alloc(FUNC(viper_board::epic_global_timer_callback), this);
 }
 
-void viper_state::mpc8240_epic_reset()
+template <typename Base>
+void viper_board<Base>::mpc8240_epic_reset()
 {
 	for (int i = 0; i < MPC8240_NUM_INTERRUPTS; i++)
 	{
@@ -2107,7 +2267,8 @@ static const uint8_t cf_card_tuples[] =
 	0x00, 0x01, 0x00, 0x00,     // CCR base (0x00000100)
 };
 
-uint64_t viper_state::cf_card_data_r(offs_t offset, uint64_t mem_mask)
+template <typename Base>
+uint64_t viper_board<Base>::cf_card_data_r(offs_t offset, uint64_t mem_mask)
 {
 	uint64_t r = 0;
 
@@ -2126,7 +2287,8 @@ uint64_t viper_state::cf_card_data_r(offs_t offset, uint64_t mem_mask)
 	return r;
 }
 
-void viper_state::cf_card_data_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::cf_card_data_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 	if (ACCESSING_BITS_16_31)
 	{
@@ -2142,7 +2304,8 @@ void viper_state::cf_card_data_w(offs_t offset, uint64_t data, uint64_t mem_mask
 	}
 }
 
-uint64_t viper_state::cf_card_r(offs_t offset, uint64_t mem_mask)
+template <typename Base>
+uint64_t viper_board<Base>::cf_card_r(offs_t offset, uint64_t mem_mask)
 {
 	uint64_t r = 0;
 
@@ -2197,7 +2360,8 @@ uint64_t viper_state::cf_card_r(offs_t offset, uint64_t mem_mask)
 	return r;
 }
 
-void viper_state::cf_card_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::cf_card_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 	//logerror("%s:compact_flash_w: %08X%08X, %08X, %08X%08X\n", machine().describe_context(), (uint32_t)(data>>32), (uint32_t)(data), offset, (uint32_t)(mem_mask >> 32), (uint32_t)(mem_mask));
 
@@ -2253,7 +2417,8 @@ void viper_state::cf_card_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 	}
 }
 
-void viper_state::unk2_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::unk2_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 	if (ACCESSING_BITS_56_63)
 	{
@@ -2264,7 +2429,8 @@ void viper_state::unk2_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 
 
 
-uint64_t viper_state::ata_r(offs_t offset, uint64_t mem_mask)
+template <typename Base>
+uint64_t viper_board<Base>::ata_r(offs_t offset, uint64_t mem_mask)
 {
 	uint64_t r = 0;
 
@@ -2286,7 +2452,8 @@ uint64_t viper_state::ata_r(offs_t offset, uint64_t mem_mask)
 	return r;
 }
 
-void viper_state::ata_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::ata_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 	if (ACCESSING_BITS_16_31)
 	{
@@ -2304,33 +2471,39 @@ void viper_state::ata_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 	}
 }
 
-uint64_t viper_state::voodoo3_io_r(offs_t offset, uint64_t mem_mask)
+template <typename Base>
+uint64_t viper_board<Base>::voodoo3_io_r(offs_t offset, uint64_t mem_mask)
 {
 	return read64be_with_32sle_device_handler(read32s_delegate(*m_voodoo, FUNC(voodoo_3_device::read_io)), offset, mem_mask);
 }
-void viper_state::voodoo3_io_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::voodoo3_io_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 //  printf("voodoo3_io_w: %08X%08X, %08X at %08X\n", (uint32_t)(data >> 32), (uint32_t)(data), offset, m_maincpu->pc());
 
 	write64be_with_32sle_device_handler(write32s_delegate(*m_voodoo, FUNC(voodoo_3_device::write_io)), offset, data, mem_mask);
 }
 
-uint64_t viper_state::voodoo3_r(offs_t offset, uint64_t mem_mask)
+template <typename Base>
+uint64_t viper_board<Base>::voodoo3_r(offs_t offset, uint64_t mem_mask)
 {
 	return read64be_with_32sle_device_handler(read32s_delegate(*m_voodoo, FUNC(voodoo_3_device::read)), offset, mem_mask);
 }
-void viper_state::voodoo3_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::voodoo3_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 //  printf("voodoo3_w: %08X%08X, %08X at %08X\n", (uint32_t)(data >> 32), (uint32_t)(data), offset, m_maincpu->pc());
 
 	write64be_with_32sle_device_handler(write32s_delegate(*m_voodoo, FUNC(voodoo_3_device::write)), offset, data, mem_mask);
 }
 
-uint64_t viper_state::voodoo3_lfb_r(offs_t offset, uint64_t mem_mask)
+template <typename Base>
+uint64_t viper_board<Base>::voodoo3_lfb_r(offs_t offset, uint64_t mem_mask)
 {
 	return read64be_with_32sle_device_handler(read32s_delegate(*m_voodoo, FUNC(voodoo_3_device::read_lfb)), offset, mem_mask);
 }
-void viper_state::voodoo3_lfb_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::voodoo3_lfb_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 //  printf("voodoo3_lfb_w: %08X%08X, %08X at %08X\n", (uint32_t)(data >> 32), (uint32_t)(data), offset, m_maincpu->pc());
 
@@ -2338,7 +2511,8 @@ void viper_state::voodoo3_lfb_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 }
 
 
-uint8_t viper_state::input_r(offs_t offset)
+template <typename Base>
+uint8_t viper_board<Base>::input_r(offs_t offset)
 {
 #if 0
 	uint64_t r = 0;
@@ -2388,7 +2562,8 @@ uint8_t viper_state::input_r(offs_t offset)
 #endif
 }
 
-void viper_state::output_w(offs_t offset, uint8_t data)
+template <typename Base>
+void viper_board<Base>::output_w(offs_t offset, uint8_t data)
 {
 	/*
 	 * -11- ---- always enabled, bit 6 first then bit 5 (sound engine control?)
@@ -2414,7 +2589,8 @@ void viper_state::output_w(offs_t offset, uint8_t data)
 	LOG("output_w %02x -> %02x\n", offset, data);
 }
 
-uint8_t viper_state::ds2430_r()
+template <typename Base>
+uint8_t viper_board<Base>::ds2430_r()
 {
 	if (!machine().side_effects_disabled())
 		m_ds2430->data_w(0);
@@ -2422,12 +2598,14 @@ uint8_t viper_state::ds2430_r()
 	return 0;
 }
 
-void viper_state::ds2430_w(uint8_t data)
+template <typename Base>
+void viper_board<Base>::ds2430_w(uint8_t data)
 {
 	m_ds2430->data_w(1);
 }
 
-uint8_t viper_state::ds2430_ext_r()
+template <typename Base>
+uint8_t viper_board<Base>::ds2430_ext_r()
 {
 	if (m_ds2430_ext.found() && !machine().side_effects_disabled())
 		m_ds2430_ext->data_w(0);
@@ -2435,13 +2613,15 @@ uint8_t viper_state::ds2430_ext_r()
 	return 0;
 }
 
-void viper_state::ds2430_ext_w(uint8_t data)
+template <typename Base>
+void viper_board<Base>::ds2430_ext_w(uint8_t data)
 {
 	if (m_ds2430_ext.found())
 		m_ds2430_ext->data_w(1);
 }
 
-void viper_state::unk1a_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::unk1a_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 	if (ACCESSING_BITS_56_63)
 	{
@@ -2449,7 +2629,8 @@ void viper_state::unk1a_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 	}
 }
 
-void viper_state::unk1b_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::unk1b_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 	if (ACCESSING_BITS_56_63)
 	{
@@ -2461,7 +2642,8 @@ void viper_state::unk1b_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 	}
 }
 
-uint64_t viper_state::unk_serial_r(offs_t offset, uint64_t mem_mask)
+template <typename Base>
+uint64_t viper_board<Base>::unk_serial_r(offs_t offset, uint64_t mem_mask)
 {
 	uint64_t r = 0;
 	if (ACCESSING_BITS_16_31)
@@ -2473,7 +2655,8 @@ uint64_t viper_state::unk_serial_r(offs_t offset, uint64_t mem_mask)
 	return r;
 }
 
-void viper_state::unk_serial_w(offs_t offset, uint64_t data, uint64_t mem_mask)
+template <typename Base>
+void viper_board<Base>::unk_serial_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 {
 	if (ACCESSING_BITS_16_31)
 	{
@@ -2525,15 +2708,16 @@ void viper_state::unk_serial_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 
 /*****************************************************************************/
 
-void viper_state::viper_map(address_map &map)
+template <typename Base>
+void viper_board<Base>::viper_map(address_map &map)
 {
 //  map.unmap_value_high();
 	map(0x00000000, 0x00ffffff).mirror(0x1000000).ram().share("workram");
-	map(0x80000000, 0x800fffff).m(*this, FUNC(viper_state::mpc8240_soc_map));
-	map(0x82000000, 0x83ffffff).rw(FUNC(viper_state::voodoo3_r), FUNC(viper_state::voodoo3_w));
-	map(0x84000000, 0x85ffffff).rw(FUNC(viper_state::voodoo3_lfb_r), FUNC(viper_state::voodoo3_lfb_w));
+	map(0x80000000, 0x800fffff).m(*this, FUNC(viper_board::mpc8240_soc_map));
+	map(0x82000000, 0x83ffffff).rw(FUNC(viper_board::voodoo3_r), FUNC(viper_board::voodoo3_w));
+	map(0x84000000, 0x85ffffff).rw(FUNC(viper_board::voodoo3_lfb_r), FUNC(viper_board::voodoo3_lfb_w));
 	// I/O space, Voodoo 3 sets 0x00800001 as BAR2
-	map(0xfe800000, 0xfe8000ff).rw(FUNC(viper_state::voodoo3_io_r), FUNC(viper_state::voodoo3_io_w));
+	map(0xfe800000, 0xfe8000ff).rw(FUNC(viper_board::voodoo3_io_r), FUNC(viper_board::voodoo3_io_w));
 	map(0xfec00000, 0xfedfffff).rw(m_pcihost, FUNC(viper_host_device::cfg_addr_r), FUNC(viper_host_device::cfg_addr_w));
 	map(0xfee00000, 0xfeefffff).rw(m_pcihost, FUNC(viper_host_device::cfg_data_r), FUNC(viper_host_device::cfg_data_w));
 	// 0xff000000, 0xff000fff - cf_card_data_r/w (installed in DRIVER_INIT(vipercf))
@@ -2542,7 +2726,7 @@ void viper_state::viper_map(address_map &map)
 //  map(0xff400xxx, 0xff400xxx) ppp2nd sense device
 	map(0xffe00000, 0xffe0000f).rw(m_duart_com, FUNC(pc16552_device::read), FUNC(pc16552_device::write));
 	map(0xffe08000, 0xffe08007).nopw(); // timestamp? watchdog?
-	map(0xffe10000, 0xffe10007).rw(FUNC(viper_state::input_r), FUNC(viper_state::output_w));
+	map(0xffe10000, 0xffe10007).rw(FUNC(viper_board::input_r), FUNC(viper_board::output_w));
 	map(0xffe20000, 0xffe20007).nopw(); // motor k-type for deluxe force feedback (xtrial, gticlub2, jpark3)
 	map(0xffe28000, 0xffe28007).nopw(); // ppp2nd/boxingm extended leds
 	map(0xffe28000, 0xffe28007).nopr(); // sscopex busy flag for secondary screen?
@@ -2551,12 +2735,12 @@ void viper_state::viper_map(address_map &map)
 //  map(0xffe28008, 0xffe2801f).noprw();
 	map(0xffe30000, 0xffe31fff).rw("m48t58", FUNC(timekeeper_device::read), FUNC(timekeeper_device::write));
 	map(0xffe40000, 0xffe40007).noprw(); // JTAG? 0x00 on normal operation, other values on POST,
-	map(0xffe50000, 0xffe50007).w(FUNC(viper_state::unk2_w));
+	map(0xffe50000, 0xffe50007).w(FUNC(viper_board::unk2_w));
 	map(0xffe60000, 0xffe60007).noprw();
-	map(0xffe70000, 0xffe70000).rw(FUNC(viper_state::ds2430_r), FUNC(viper_state::ds2430_w));
-	map(0xffe78000, 0xffe78000).rw(FUNC(viper_state::ds2430_ext_r), FUNC(viper_state::ds2430_ext_w));
-	map(0xffe80000, 0xffe80007).w(FUNC(viper_state::unk1a_w));
-	map(0xffe88000, 0xffe88007).w(FUNC(viper_state::unk1b_w));
+	map(0xffe70000, 0xffe70000).rw(FUNC(viper_board::ds2430_r), FUNC(viper_board::ds2430_w));
+	map(0xffe78000, 0xffe78000).rw(FUNC(viper_board::ds2430_ext_r), FUNC(viper_board::ds2430_ext_w));
+	map(0xffe80000, 0xffe80007).w(FUNC(viper_board::unk1a_w));
+	map(0xffe88000, 0xffe88007).w(FUNC(viper_board::unk1b_w));
 	map(0xffe98000, 0xffe98007).m(m_lanc, FUNC(k056230_viper_device::regs_map));
 	map(0xffe9a000, 0xffe9bfff).rw(m_lanc, FUNC(k056230_viper_device::ram_r), FUNC(k056230_viper_device::ram_w));
 	map(0xffea0000, 0xffea0007).lr8(
@@ -2569,7 +2753,8 @@ void viper_state::viper_map(address_map &map)
 	map(0xfff00000, 0xfff3ffff).rom().region("user1", 0);       // Boot ROM
 }
 
-void viper_state::wcombat_map(address_map &map)
+template <typename Base>
+void viper_board<Base>::wcombat_map(address_map &map)
 {
 	viper_serial_boards_map(map);
 	// TODO: board on the left board of a Japanese or Asian linked cabinet: four
@@ -2579,13 +2764,15 @@ void viper_state::wcombat_map(address_map &map)
 	map(0xff620000, 0xff63ffff).ram();
 }
 
-void viper_state::viper_serial_boards_map(address_map &map)
+template <typename Base>
+void viper_board<Base>::viper_serial_boards_map(address_map &map)
 {
 	viper_map(map);
-	map(0xffe00000, 0xffe0000f).w(FUNC(viper_state::serial_boards_duart_w));
+	map(0xffe00000, 0xffe0000f).w(FUNC(viper_board::serial_boards_duart_w));
 }
 
-void viper_state::serial_boards_duart_w(offs_t offset, u8 data)
+template <typename Base>
+void viper_board<Base>::serial_boards_duart_w(offs_t offset, u8 data)
 {
 	// the divisor (DLAB set) and line control of each UART, for its board
 	int const chan = BIT(offset, 3);
@@ -2612,16 +2799,18 @@ void viper_state::serial_boards_duart_w(offs_t offset, u8 data)
 	m_duart_com->write(offset, data);
 }
 
-void viper_state::viper_ppp_map(address_map &map)
+template <typename Base>
+void viper_board<Base>::viper_ppp_map(address_map &map)
 {
 	viper_map(map);
 	map(0xff400108, 0xff40012f).nopw(); // ppp2nd lamps
-	map(0xff400200, 0xff40023f).r(FUNC(viper_state::ppp_sensor_r));
+	map(0xff400200, 0xff40023f).r(FUNC(viper_board::ppp_sensor_r));
 }
 
 /*****************************************************************************/
 
-int viper_state::ds2430_combined_r()
+template <typename Base>
+int viper_board<Base>::ds2430_combined_r()
 {
 	// Inactive DS2430A is held in reset state
 	return m_ds2430->data_r() || m_ds2430_ext->data_r();
@@ -3195,6 +3384,75 @@ INPUT_PORTS_START( wcombat4p )
 	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(4)
 INPUT_PORTS_END
 
+// the boards of a linked cabinet: both see the LAN board, SW:2 tells the sides apart
+INPUT_PORTS_START( wcombat_link_left )
+	PORT_INCLUDE( wcombat4p )
+
+	PORT_MODIFY("IN4")
+	PORT_CONFNAME( 0x10, 0x10, "Linked Cabinet (4 Players)" )
+	PORT_CONFSETTING( 0x00, DEF_STR( No ) )
+	PORT_CONFSETTING( 0x10, DEF_STR( Yes ) )
+
+	// a lightgun's X spans both screens (0-511): players 1 and 2 aim at the
+	// left one, players 3 and 4 at the right one; the game draws the sights
+	PORT_MODIFY("AIM0")
+	PORT_BIT( 0x1ff, 0x80, IPT_LIGHTGUN_X ) PORT_MINMAX(0x000, 0x1ff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(1)
+	PORT_MODIFY("AIM1")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(1)
+	PORT_MODIFY("AIM2")
+	PORT_BIT( 0x1ff, 0x80, IPT_LIGHTGUN_X ) PORT_MINMAX(0x000, 0x1ff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
+	PORT_MODIFY("AIM3")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
+	PORT_MODIFY("AIM4")
+	PORT_BIT( 0x1ff, 0x180, IPT_LIGHTGUN_X ) PORT_MINMAX(0x000, 0x1ff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(3)
+	PORT_MODIFY("AIM5")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(3)
+	PORT_MODIFY("AIM6")
+	PORT_BIT( 0x1ff, 0x180, IPT_LIGHTGUN_X ) PORT_MINMAX(0x000, 0x1ff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(4)
+	PORT_MODIFY("AIM7")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(4)
+INPUT_PORTS_END
+
+// the right board's own buttons and rifle inputs are not wired
+INPUT_PORTS_START( wcombat_link_right )
+	PORT_INCLUDE( wcombat_link_left )
+
+	PORT_MODIFY("IN2")
+	PORT_DIPNAME( 0x04, 0x00, "Mirror Screen Y / Linked Cabinet Side" ) PORT_DIPLOCATION("SW:2")
+	PORT_DIPSETTING( 0x04, "No / Players 1-2" )
+	PORT_DIPSETTING( 0x00, "Yes / Players 3-4" )
+
+	PORT_MODIFY("IN3")
+	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_MODIFY("IN4")
+	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_MODIFY("IN5")
+	PORT_BIT( 0xf0, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_MODIFY("IOB")
+	PORT_BIT( 0xffffff, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_MODIFY("AIM0")
+	PORT_BIT( 0xff, 0x80, IPT_UNUSED )
+	PORT_MODIFY("AIM1")
+	PORT_BIT( 0xff, 0x80, IPT_UNUSED )
+	PORT_MODIFY("AIM2")
+	PORT_BIT( 0xff, 0x80, IPT_UNUSED )
+	PORT_MODIFY("AIM3")
+	PORT_BIT( 0xff, 0x80, IPT_UNUSED )
+	PORT_MODIFY("AIM4")
+	PORT_BIT( 0xff, 0x80, IPT_UNUSED )
+	PORT_MODIFY("AIM5")
+	PORT_BIT( 0xff, 0x80, IPT_UNUSED )
+	PORT_MODIFY("AIM6")
+	PORT_BIT( 0xff, 0x80, IPT_UNUSED )
+	PORT_MODIFY("AIM7")
+	PORT_BIT( 0xff, 0x80, IPT_UNUSED )
+INPUT_PORTS_END
+
+INPUT_PORTS_START( wcombat_link )
+INPUT_PORTS_END
+
 INPUT_PORTS_START( xtrial )
 	PORT_INCLUDE( viper )
 
@@ -3257,31 +3515,36 @@ INPUT_PORTS_END
 
 /*****************************************************************************/
 
-void viper_state::lanc_int(int state)
+template <typename Base>
+void viper_board<Base>::lanc_int(int state)
 {
 	if (state)
 		mpc8240_interrupt(MPC8240_IRQ1);
 }
 
-void viper_state::uart_int(int state)
+template <typename Base>
+void viper_board<Base>::uart_int(int state)
 {
 	if (state)
 		mpc8240_interrupt(MPC8240_IRQ2);
 }
 
-void viper_state::voodoo_vblank(int state)
+template <typename Base>
+void viper_board<Base>::voodoo_vblank(int state)
 {
 	if (state)
 		mpc8240_interrupt(MPC8240_IRQ0);
 }
 
-void viper_state::voodoo_pciint(int state)
+template <typename Base>
+void viper_board<Base>::voodoo_pciint(int state)
 {
 	if (state)
 		mpc8240_interrupt(MPC8240_IRQ4);
 }
 
-TIMER_DEVICE_CALLBACK_MEMBER(viper_state::sound_timer_callback)
+template <typename Base>
+TIMER_DEVICE_CALLBACK_MEMBER(viper_board<Base>::sound_timer_callback)
 {
 	if (!m_sound_irq_enabled)
 	{
@@ -3307,11 +3570,12 @@ TIMER_DEVICE_CALLBACK_MEMBER(viper_state::sound_timer_callback)
 	m_sound_buffer_offset ^= 0x800;
 }
 
-void viper_state::machine_start()
+template <typename Base>
+void viper_board<Base>::board_start()
 {
 	mpc8240_epic_init();
 
-	m_i2c.timer = timer_alloc(FUNC(viper_state::i2c_timer_callback), this);
+	m_i2c.timer = timer_alloc(FUNC(viper_board::i2c_timer_callback), this);
 
 	/* set conservative DRC options */
 	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS);
@@ -3331,7 +3595,7 @@ void viper_state::machine_start()
 		{ "p9112",    0x0100edf8, 0x48000000, 200 }, // b . waiting for an interrupt
 	};
 	for (const auto &l : idle_loops)
-		if (!strcmp(system().name, l.name) || !strcmp(system().parent, l.name))
+		if (!strcmp(machine().system().name, l.name) || !strcmp(machine().system().parent, l.name))
 			m_maincpu->ppcdrc_add_hotspot(l.pc, l.opcode, l.cycles);
 
 	/* configure fast RAM regions for DRC */
@@ -3373,7 +3637,8 @@ void viper_state::machine_start()
 	std::fill(std::begin(m_unk_serial_regs), std::end(m_unk_serial_regs), 0);
 }
 
-void viper_state::machine_reset()
+template <typename Base>
+void viper_board<Base>::board_reset()
 {
 	mpc8240_epic_reset();
 
@@ -3402,12 +3667,13 @@ void viper_state::machine_reset()
 		m_ds2430_ext->data_w(1);
 }
 
-void viper_state::viper(machine_config &config)
+template <typename Base>
+void viper_board<Base>::viper(machine_config &config)
 {
 	/* basic machine hardware */
 	MPC8240(config, m_maincpu, PCI_CLOCK * 6); // 200 Mhz
 	m_maincpu->set_bus_frequency(PCI_CLOCK * 2); // TODO: x2 for AGP, Epic gets x1
-	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::viper_map);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_board::viper_map);
 
 	DS2430A(config, m_ds2430);
 
@@ -3420,18 +3686,18 @@ void viper_state::viper(machine_config &config)
 	PC16552D(config, "duart_com");
 	// TODO: unverified clocks and channel types, likely connects to sensor motion based games
 	NS16550(config, "duart_com:chan0", XTAL(19'660'800));
-	NS16550(config, "duart_com:chan1", XTAL(19'660'800)).out_int_callback().set(FUNC(viper_state::uart_int));
+	NS16550(config, "duart_com:chan1", XTAL(19'660'800)).out_int_callback().set(FUNC(viper_board::uart_int));
 
 	K056230_VIPER(config, m_lanc, 0U);
-	m_lanc->irq_cb().set(FUNC(viper_state::lanc_int));
+	m_lanc->irq_cb().set(FUNC(viper_board::lanc_int));
 
 	VOODOO_3(config, m_voodoo, voodoo_3_device::NOMINAL_CLOCK);
 	m_voodoo->set_fbmem(8); // TODO: should be 16, implement VMI_DATA_5 strapping pin in Voodoo 3 core instead
 	m_voodoo->set_screen("screen");
 	m_voodoo->set_cpu("maincpu");
 	m_voodoo->set_status_cycles(1000); // optimization to consume extra cycles when polling status
-	m_voodoo->vblank_callback().set(FUNC(viper_state::voodoo_vblank));
-	m_voodoo->pciint_callback().set(FUNC(viper_state::voodoo_pciint));
+	m_voodoo->vblank_callback().set(FUNC(viper_board::voodoo_vblank));
+	m_voodoo->pciint_callback().set(FUNC(viper_board::voodoo_pciint));
 
 	/* video hardware */
 	screen_device &screen(SCREEN(config, "screen"));
@@ -3439,7 +3705,7 @@ void viper_state::viper(machine_config &config)
 	screen.set_refresh_hz(60);
 	screen.set_size(1024, 768);
 	screen.set_visarea(0, 1024 - 1, 0, 768 - 1);
-	screen.set_screen_update(FUNC(viper_state::screen_update));
+	screen.set_screen_update(FUNC(viper_board::screen_update));
 
 	PALETTE(config, "palette").set_entries(65536);
 
@@ -3454,17 +3720,19 @@ void viper_state::viper(machine_config &config)
 	// The frequency is picked such that the DMADAC buffer should never overflow or underflow.
 	// Note that adjusting this value has gameplay consequences for ppp2nd: the gameplay's note and animation timings are tied directly to values updated using IRQ3,
 	// so having IRQ3 trigger too quickly or too slowly will mean that the gameplay will either be too fast or too slow.
-	TIMER(config, "sound_timer").configure_periodic(FUNC(viper_state::sound_timer_callback), attotime::from_hz(44100.0 / 256));
+	TIMER(config, "sound_timer").configure_periodic(FUNC(viper_board::sound_timer_callback), attotime::from_hz(44100.0 / 256));
 }
 
-void viper_state::viper_ppp(machine_config &config)
+template <typename Base>
+void viper_board<Base>::viper_ppp(machine_config &config)
 {
 	viper(config);
-	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::viper_ppp_map);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_board::viper_ppp_map);
 }
 
 // mocapb / p911 alt speaker config
-void viper_state::viper_fullbody(machine_config &config)
+template <typename Base>
+void viper_board<Base>::viper_fullbody(machine_config &config)
 {
 	viper(config);
 	config.device_remove("speaker");
@@ -3473,39 +3741,41 @@ void viper_state::viper_fullbody(machine_config &config)
 	DMADAC(config.replace(), "dacr").add_route(ALL_OUTPUTS, "speaker", 1.0, 1);
 }
 
+template <typename Base>
 template <u8 Region>
-void viper_state::viper_p911(machine_config &config)
+void viper_board<Base>::viper_p911(machine_config &config)
 {
 	viper_fullbody(config);
-	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::viper_serial_boards_map);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_board::viper_serial_boards_map);
 
 	// the sensor board talks to UART A
 	P911_SENSOR(config, m_p911_sensor, XTAL(19'660'800));
 	m_p911_sensor->set_timekeeper("m48t58");
 	m_p911_sensor->set_region(Region);
-	ns16550_device &chan0 = *subdevice<ns16550_device>("duart_com:chan0");
+	ns16550_device &chan0 = *this->template subdevice<ns16550_device>("duart_com:chan0");
 	chan0.out_tx_callback().set(m_p911_sensor, FUNC(p911_sensor_device::rxd_w));
 	m_p911_sensor->txd_handler().set(chan0, FUNC(ns16550_device::rx_w));
 
 	// the body sensor talks to UART B
 	P911_BODY_SENSOR(config, m_p911_body, XTAL(19'660'800));
-	ns16550_device &chan1 = *subdevice<ns16550_device>("duart_com:chan1");
+	ns16550_device &chan1 = *this->template subdevice<ns16550_device>("duart_com:chan1");
 	chan1.out_tx_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rxd_w));
 	m_p911_body->txd_handler().set(chan1, FUNC(ns16550_device::rx_w));
 	chan1.out_rts_callback().set(m_p911_body, FUNC(p911_body_sensor_device::rts_w));
 }
 
 // one side of the cabinet: its IR gun board on UART B
-void viper_state::viper_wcombat(machine_config &config)
+template <typename Base>
+void viper_board<Base>::viper_wcombat(machine_config &config)
 {
 	viper(config);
-	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::wcombat_map);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_board::wcombat_map);
 
 	// UART B goes to the gun board, or on the right board of a linked
 	// cabinet to the I/O board; the game picks them by the line rate
 	WCOMBAT_GUN_BOARD(config, m_wcombat_gun, XTAL(19'660'800));
 	WCOMBAT_IO_BOARD(config, m_wcombat_io, XTAL(19'660'800));
-	ns16550_device &chan1 = *subdevice<ns16550_device>("duart_com:chan1");
+	ns16550_device &chan1 = *this->template subdevice<ns16550_device>("duart_com:chan1");
 	input_merger_device &rxd(INPUT_MERGER_ALL_HIGH(config, "uartb_rxd"));
 	rxd.output_handler().set(chan1, FUNC(ns16550_device::rx_w));
 	chan1.out_tx_callback().set(m_wcombat_gun, FUNC(wcombat_gun_board_device::rxd_w));
@@ -3515,52 +3785,71 @@ void viper_state::viper_wcombat(machine_config &config)
 	m_wcombat_gun->cts_handler().set(chan1, FUNC(ns16550_device::cts_w));
 }
 
+void viper_link_state::wcombat_link(machine_config &config)
+{
+	// the left board reads the rifles and buttons of all four players,
+	// the right board talks to the I/O board
+	VIPER_BOARD(config, m_board[0], &viper_board_device::viper_wcombat, &viper_board_device::init_vipercf,
+			INPUT_PORTS_NAME(wcombat_link_left), ":rboard:lanc");
+	VIPER_BOARD(config, m_board[1], &viper_board_device::viper_wcombat, &viper_board_device::init_vipercf,
+			INPUT_PORTS_NAME(wcombat_link_right), ":lboard:lanc", ":lboard:IOB");
+
+	config.set_default_layout(layout_wcombatl);
+}
+
 // the sequel keeps the boards and adds the security dongle
+template <typename Base>
 template <u8 Region>
-void viper_state::viper_p9112(machine_config &config)
+void viper_board<Base>::viper_p9112(machine_config &config)
 {
 	viper_p911<Region>(config);
 	DS2430A(config, m_ds2430_ext);
 }
 
-void viper_state::omz3d_map(address_map &map)
+template <typename Base>
+void viper_board<Base>::omz3d_map(address_map &map)
 {
 	map(0x00000, 0x0ffff).rom().region("ioboard", 0);
 }
 
-void viper_state::viper_omz(machine_config &config)
+template <typename Base>
+void viper_board<Base>::viper_omz(machine_config &config)
 {
 	viper(config);
 
 	upd784031_device &omz3dcpu(UPD784031(config, "omz3dcpu", 12000000));
-	omz3dcpu.set_addrmap(AS_PROGRAM, &viper_state::omz3d_map);
+	omz3dcpu.set_addrmap(AS_PROGRAM, &viper_board::omz3d_map);
 }
 
 /*****************************************************************************/
 
-void viper_state::init_viper()
+template <typename Base>
+void viper_board<Base>::init_viper()
 {
 //  m_maincpu->space(AS_PROGRAM).install_legacy_readwrite_handler( *ide, 0xff200000, 0xff207fff, FUNC(hdd_r), FUNC(hdd_w) ); //TODO
 }
 
-void viper_state::init_viperhd()
+template <typename Base>
+void viper_board<Base>::init_viperhd()
 {
 	init_viper();
 
-	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0xff300000, 0xff300fff, read64s_delegate(*this, FUNC(viper_state::ata_r)), write64s_delegate(*this, FUNC(viper_state::ata_w)));
+	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0xff300000, 0xff300fff, read64s_delegate(*this, FUNC(viper_board::ata_r)), write64s_delegate(*this, FUNC(viper_board::ata_w)));
 }
 
-void viper_state::init_vipercf()
+template <typename Base>
+void viper_board<Base>::init_vipercf()
 {
 	init_viper();
 
-	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0xff000000, 0xff000fff, read64s_delegate(*this, FUNC(viper_state::cf_card_data_r)), write64s_delegate(*this, FUNC(viper_state::cf_card_data_w)));
-	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0xff200000, 0xff200fff, read64s_delegate(*this, FUNC(viper_state::cf_card_r)), write64s_delegate(*this, FUNC(viper_state::cf_card_w)));
+	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0xff000000, 0xff000fff, read64s_delegate(*this, FUNC(viper_board::cf_card_data_r)), write64s_delegate(*this, FUNC(viper_board::cf_card_data_w)));
+	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0xff200000, 0xff200fff, read64s_delegate(*this, FUNC(viper_board::cf_card_r)), write64s_delegate(*this, FUNC(viper_board::cf_card_w)));
 
-	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0xff300000, 0xff300fff, read64s_delegate(*this, FUNC(viper_state::unk_serial_r)), write64s_delegate(*this, FUNC(viper_state::unk_serial_w)));
+	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0xff300000, 0xff300fff, read64s_delegate(*this, FUNC(viper_board::unk_serial_r)), write64s_delegate(*this, FUNC(viper_board::unk_serial_w)));
 }
 
-uint16_t viper_state::ppp_sensor_r(offs_t offset)
+template <typename Base>
+uint16_t viper_board<Base>::ppp_sensor_r(offs_t offset)
 {
 	switch(offset)
 	{
@@ -4013,6 +4302,27 @@ ROM_START(wcombat) //*
 	DISK_IMAGE( "c22d02", 0, SHA1(69a24c9e36b073021d55bec27d89fcc0254a60cc) ) // chs 978,8,32
 ROM_END
 
+#define VIPER_BIOS_BOARD(board) \
+	ROM_REGION64_BE(0x40000, board ":user1", 0) \
+		ROM_LOAD_BIOS(0, "941b01.u25", 0x00000, 0x40000, CRC(233e5159) SHA1(66ff268d5bf78fbfa48cdc3e1b08f8956cfd6cfb)) \
+		ROM_LOAD_BIOS(1, "941a01.u25", 0x00000, 0x40000, CRC(df6f88d6) SHA1(2bc10e4fbec36573aa8b6878492d37665f074d87))
+
+#define WCOMBAT_BOARD(board) \
+	VIPER_BIOS_BOARD(board) \
+	ROM_REGION(0x28, board ":ds2430", ROMREGION_ERASE00) \
+	ROM_LOAD("ds2430.u3", 0x00, 0x28, BAD_DUMP CRC(f1511505) SHA1(ed7cd9b2763b3e377df9663943160f9871f65105)) \
+	ROM_REGION(0x2000, board ":m48t58", ROMREGION_ERASE00) \
+	ROM_LOAD("wcombat_nvram.u39", 0x00000, 0x2000, CRC(4f8b5858) SHA1(68066241c6f9db7f45e55b3c5da101987f4ce53c)) \
+	DISK_REGION( board ":ata:0:hdd" ) \
+	DISK_IMAGE( "c22d02", 0, SHA1(69a24c9e36b073021d55bec27d89fcc0254a60cc) )
+
+ROM_START(wcombatl)
+	ROM_SYSTEM_BIOS(0, "bios0", "GM941B01 (01/15/01)")
+	ROM_SYSTEM_BIOS(1, "bios1", "GM941A01 (03/10/00)")
+	WCOMBAT_BOARD("lboard")
+	WCOMBAT_BOARD("rboard")
+ROM_END
+
 ROM_START(wcombatk) //*
 	VIPER_BIOS
 
@@ -4187,6 +4497,7 @@ GAME(2002, tsurugij,  tsurugi,   viper,     tsurugi,    viper_state, init_viperc
 GAME(2002, wcombat,   kviper,    viper_wcombat, wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver AAD:B)", MACHINE_NOT_WORKING)
 GAME(2002, wcombatk,  wcombat,   viper_wcombat, wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver KBC:B)", MACHINE_NOT_WORKING)
 GAME(2002, wcombatu,  wcombat,   viper,     wcombat2p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat / Warzaid (ver UCD:B)", MACHINE_NOT_WORKING)
+GAME(2002, wcombatl,  wcombat,   wcombat_link, wcombat_link, viper_link_state, empty_init, ROT0, "Konami", "World Combat (ver AAD:B, linked 4 players cabinet)", MACHINE_NOT_WORKING)
 GAME(2002, wcombatj,  wcombat,   viper_wcombat, wcombat4p,  viper_state, init_vipercf,  ROT0,  "Konami", "World Combat (ver JAA)", MACHINE_NOT_WORKING)
 GAME(2002, xtrial,    kviper,    viper,     xtrial,     viper_state, init_vipercf,  ROT0,  "Konami", "Xtrial Racing (ver JAB)", MACHINE_NOT_WORKING)
 
