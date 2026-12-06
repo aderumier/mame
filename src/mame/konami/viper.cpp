@@ -901,7 +901,6 @@ public:
 protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
-	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 
 	virtual void received(u8 data) override;
 
@@ -923,24 +922,8 @@ namespace {
 wcombat_gun_board_device::wcombat_gun_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
 	: viper_serial_board_device(mconfig, WCOMBAT_GUN_BOARD, tag, owner, clock, 55)
 	, m_cts(*this)
-	, m_aim(*this, "AIM%u", 0U)
+	, m_aim(*this, "^AIM%u", 0U) // on the main board so the rifles are players 1 and 2
 {
-}
-
-static INPUT_PORTS_START( wcombat_gun_board )
-	PORT_START("AIM0")
-	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(1)
-	PORT_START("AIM1")
-	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(1)
-	PORT_START("AIM2")
-	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
-	PORT_START("AIM3")
-	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
-INPUT_PORTS_END
-
-ioport_constructor wcombat_gun_board_device::device_input_ports() const
-{
-	return INPUT_PORTS_NAME(wcombat_gun_board);
 }
 
 void wcombat_gun_board_device::device_start()
@@ -2967,7 +2950,15 @@ INPUT_PORTS_START( wcombat4p )
 	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_START4 )
 	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_START3 )
 
-	// TODO: non-i2c analog ports (read through the left viper pcb's serial port)
+	// IR rifles, reported by the gun board on the second UART
+	PORT_START("AIM0")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(1)
+	PORT_START("AIM1")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(1)
+	PORT_START("AIM2")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
+	PORT_START("AIM3")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
 INPUT_PORTS_END
 
 INPUT_PORTS_START( xtrial )
