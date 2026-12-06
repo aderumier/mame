@@ -3990,6 +3990,7 @@ void viper_board<Base>::board_start()
 		{ "sscopefh", 0x010ada08, 0x2c030000, 200 }, // bl status / cmpi / beq poll
 		{ "p911",     0x0000f14c, 0x48000000, 200 }, // b . waiting for an interrupt
 		{ "p9112",    0x0100edf8, 0x48000000, 200 }, // b . waiting for an interrupt
+		{ "wcombat",  0x0100ee34, 0x48000000, 200 }, // b . waiting for an interrupt
 	};
 	for (const auto &l : idle_loops)
 		if (!strcmp(machine().system().name, l.name) || !strcmp(machine().system().parent, l.name))
