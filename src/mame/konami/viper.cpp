@@ -3704,6 +3704,11 @@ INPUT_PORTS_START( xtrial )
 	PORT_BIT( 0x1ff, 0x000, IPT_PEDAL3 ) PORT_NAME("Handbrake Lever") PORT_MINMAX(0x101,0x0ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(50) PORT_REVERSE
 INPUT_PORTS_END
 
+// A blank NVRAM stops at boot with DEVICE ERROR / STEERING WHEEL: the game
+// loads the wheel's travel from backup memory, saved by I/O CALIBRATE in the
+// test menu (turn fully left, then right), and wants the clock set in BOOK
+// KEEPING.  The steering motor is the byte at 0xffe20000 (bit 7 on, bit 4
+// direction, bits 0-3 torque).
 INPUT_PORTS_START( code1d )
 	PORT_INCLUDE( viper )
 
