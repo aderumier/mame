@@ -377,16 +377,35 @@ public:
 	thunderh_state(const machine_config &mconfig, device_type type, const char *tag)
 		: gticlub_state(mconfig, type, tag)
 		, m_gn680(*this, "gn680")
+		, m_gn680_lanc(*this, "gn680_lanc")
+		, m_gun(*this, "GUN%u", 0U)
 	{ }
 
 	void thunderh(machine_config &config) ATTR_COLD;
 
+protected:
+	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
+
 private:
-	void gn680_sysctrl_w(uint16_t data);
+	uint16_t gn680_camera_r(offs_t offset);
+	void gn680_camera_w(offs_t offset, uint16_t data);
+	void gn680_update_irq();
+	TIMER_CALLBACK_MEMBER(camera_frame);
+	TIMER_CALLBACK_MEMBER(camera_line);
 
 	void gn680_memmap(address_map &map) ATTR_COLD;
 
 	required_device<cpu_device> m_gn680;
+	required_device<k056230_device> m_gn680_lanc;
+	required_ioport_array<4> m_gun;
+
+	emu_timer *m_camera_frame_timer = nullptr;
+	emu_timer *m_camera_line_timer = nullptr;
+	uint8_t m_camera_status = 0;        // bits 4/5: spot line A/B, 6/7: end of frame A/B, 3: timer
+	uint16_t m_camera_data[2][3]{};     // per camera: x, line, width
+	uint8_t m_camera_x[2]{}, m_camera_y[2][2]{}; // spot x, first line of each lamp
+	uint8_t m_camera_lines = 0;         // spot lines sent this frame
 };
 
 // with Voodoo based video board
@@ -586,22 +605,144 @@ void gticlub_base_state::sound_memmap(address_map &map)
 
 /*****************************************************************************/
 
-void thunderh_state::gn680_sysctrl_w(uint16_t data)
+/*
+    GN680 gun I/O board (Thunder Hurricane)
+
+    Each gun holds a CCD camera that sees IR lamps around the screen. The
+    board digitises the bright spot of each camera: for every scan line
+    crossing it, IRQ 6 is raised with the spot's x, line and width
+    (0x300000/2/4 for camera A, 0x300006/8/a for B, status 0x30000f bit 4/5,
+    acked by writing 0x30000c/e), and IRQ 5 ends each camera frame (bit 6/7,
+    acked at 0x300004/6). The program keeps the lines 5-12 pixels wide,
+    needs at least 8 of them and averages them into the aim position, which
+    it sends to the main board through a K056230 (node 1, IRQ 3). IRQ 4 is a
+    timer (LEDs, link timeout) acked at 0x30000a; 0x30000e bits 0-3 are the
+    DIP switches and writes to 0x300000 drive the watchdog (bit 15) and LEDs.
+
+    The program groups the lines into spots and looks for the two lamps:
+    two spots of 4-28 lines (total width 20-210) about 0x50 apart
+    vertically (0x30-0xa0, x within 0x28; x is counted in units of 2 and
+    lines in units of 4). The cameras are simulated: each frame two spots
+    of 9 lines, 20 lines apart, are placed where the gun aims.
+
+    The camera is mounted on its side: a spot line moves the aim
+    horizontally (6.4 pixels per line, the screen centre at line 55.75,
+    the lower lamp is a line further for half steps) and the spot x moves
+    it vertically (3.18 pixels per unit, the centre at 153.1). The program
+    reports the aim in pixels from the screen centre (GUN SETTINGS in the
+    test menu shows it), +-256 by +-192 on screen, and clamps it at
+    +-280 by +-220.
+*/
+
+static constexpr unsigned CAMERA_SPOT_LINES = 9;
+static constexpr unsigned CAMERA_LAMP_GAP = 20;
+
+uint16_t thunderh_state::gn680_camera_r(offs_t offset)
 {
-	// bit 15 = watchdog toggle
-	// lower 4 bits = LEDs?
+	switch (offset)
+	{
+		case 0: case 1: case 2: return m_camera_data[0][offset];
+		case 3: case 4: case 5: return m_camera_data[1][offset - 3];
+		case 7: return m_camera_status | 0x0f;
+	}
+	return 0;
 }
 
-// WORD at 30000e: IRQ 5 tests bits 6 and 7, IRQ 6 tests bits 4 and 5
-// IRQ 3 tests for network/056230 at 310000 to communicate with the main pcb
+void thunderh_state::gn680_camera_w(offs_t offset, uint16_t data)
+{
+	switch (offset)
+	{
+		case 0: break; // watchdog and LEDs
+		case 2: m_camera_status &= ~0x40; break;
+		case 3: m_camera_status &= ~0x80; break;
+		case 5: m_camera_status &= ~0x08; break;
+		case 6: m_camera_status &= ~0x10; break;
+		case 7: m_camera_status &= ~0x20; break;
+	}
+	gn680_update_irq();
+}
+
+void thunderh_state::gn680_update_irq()
+{
+	m_gn680->set_input_line(M68K_IRQ_4, BIT(m_camera_status, 3) ? ASSERT_LINE : CLEAR_LINE);
+	m_gn680->set_input_line(M68K_IRQ_5, (m_camera_status & 0xc0) ? ASSERT_LINE : CLEAR_LINE);
+	m_gn680->set_input_line(M68K_IRQ_6, (m_camera_status & 0x30) ? ASSERT_LINE : CLEAR_LINE);
+}
+
+TIMER_CALLBACK_MEMBER(thunderh_state::camera_frame)
+{
+	for (int i = 0; i < 2; i++)
+	{
+		// aim in pixels from the screen centre
+		double const x = (m_gun[i * 2]->read() - 127.5) * 512.0 / 255.0;
+		double const y = (m_gun[i * 2 + 1]->read() - 127.5) * 384.0 / 255.0;
+		int const halfline = int(std::lround((55.75 - x / 6.4) * 2.0));
+		m_camera_y[i][0] = halfline >> 1;
+		m_camera_y[i][1] = (halfline >> 1) + CAMERA_LAMP_GAP + (halfline & 1);
+		m_camera_x[i] = uint8_t(std::lround(153.1 + y / 3.18));
+	}
+	m_camera_lines = 0;
+	m_camera_status |= 0x08;
+	gn680_update_irq();
+	m_camera_line_timer->adjust(attotime::from_usec(64));
+}
+
+TIMER_CALLBACK_MEMBER(thunderh_state::camera_line)
+{
+	if (m_camera_lines < CAMERA_SPOT_LINES * 2)
+	{
+		// lines of the upper lamp, then of the lower one
+		int const lamp = (m_camera_lines < CAMERA_SPOT_LINES) ? 0 : 1;
+		unsigned const line = m_camera_lines - lamp * CAMERA_SPOT_LINES;
+		for (int i = 0; i < 2; i++)
+		{
+			m_camera_data[i][0] = m_camera_x[i];
+			m_camera_data[i][1] = m_camera_y[i][lamp] + line;
+			m_camera_data[i][2] = 8;
+		}
+		m_camera_lines++;
+		m_camera_status |= 0x30;
+		m_camera_line_timer->adjust(attotime::from_usec(64));
+	}
+	else
+	{
+		m_camera_status |= 0xc0;
+	}
+	gn680_update_irq();
+}
+
+void thunderh_state::machine_start()
+{
+	gticlub_state::machine_start();
+
+	m_camera_frame_timer = timer_alloc(FUNC(thunderh_state::camera_frame), this);
+	m_camera_line_timer = timer_alloc(FUNC(thunderh_state::camera_line), this);
+
+	save_item(NAME(m_camera_status));
+	save_item(NAME(m_camera_data));
+	save_item(NAME(m_camera_x));
+	save_item(NAME(m_camera_y));
+	save_item(NAME(m_camera_lines));
+}
+
+void thunderh_state::machine_reset()
+{
+	gticlub_state::machine_reset();
+
+	m_camera_status = 0;
+	m_camera_lines = 0;
+	m_camera_frame_timer->adjust(attotime::from_hz(60), 0, attotime::from_hz(60));
+	m_camera_line_timer->adjust(attotime::never);
+	gn680_update_irq();
+}
 
 void thunderh_state::gn680_memmap(address_map &map)
 {
 	map(0x000000, 0x01ffff).rom();
 	map(0x200000, 0x203fff).ram();
-	map(0x300000, 0x300001).w(FUNC(thunderh_state::gn680_sysctrl_w));
-//  map(0x310000, 0x311fff).nopw(); //056230 regs?
-//  map(0x312000, 0x313fff).nopw(); //056230 ram?
+	map(0x300000, 0x30000f).rw(FUNC(thunderh_state::gn680_camera_r), FUNC(thunderh_state::gn680_camera_w));
+	map(0x310000, 0x313fff).m(m_gn680_lanc, FUNC(k056230_device::regs_map)).umask16(0x00ff);
+	map(0x314000, 0x317fff).rw(m_gn680_lanc, FUNC(k056230_device::ram_r), FUNC(k056230_device::ram_w)).umask16(0x00ff);
 }
 
 /*****************************************************************************/
@@ -747,7 +888,9 @@ static INPUT_PORTS_START( thunderh )
 	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_SERVICE1 ) PORT_NAME("Service Button") PORT_CODE(KEYCODE_9)
 	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_COIN1 )
 	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_COIN2 )
-	PORT_DIPNAME( 0x01, 0x00, "DIP1" ) PORT_DIPLOCATION("SW:1")
+	// with only this switch on, the players aim with the joysticks (the
+	// guns are ignored and their errors are not checked)
+	PORT_DIPNAME( 0x01, 0x01, "Joystick Aim (No Guns)" ) PORT_DIPLOCATION("SW:1")
 	PORT_DIPSETTING( 0x01, DEF_STR( Off ) )
 	PORT_DIPSETTING( 0x00, DEF_STR( On ) )
 	PORT_DIPNAME( 0x02, 0x02, "DIP2" ) PORT_DIPLOCATION("SW:2")
@@ -759,6 +902,15 @@ static INPUT_PORTS_START( thunderh )
 	PORT_DIPNAME( 0x08, 0x08, "DIP4" ) PORT_DIPLOCATION("SW:4")
 	PORT_DIPSETTING( 0x08, DEF_STR( Off ) )
 	PORT_DIPSETTING( 0x00, DEF_STR( On ) )
+
+	PORT_START("GUN0")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_SENSITIVITY(35) PORT_KEYDELTA(5) PORT_PLAYER(1)
+	PORT_START("GUN1")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_SENSITIVITY(35) PORT_KEYDELTA(5) PORT_PLAYER(1)
+	PORT_START("GUN2")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_SENSITIVITY(35) PORT_KEYDELTA(5) PORT_PLAYER(2)
+	PORT_START("GUN3")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_SENSITIVITY(35) PORT_KEYDELTA(5) PORT_PLAYER(2)
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( hangplt )
@@ -1070,10 +1222,14 @@ void thunderh_state::thunderh(machine_config &config)
 	m_adc1038->set_gti_club_hack(false);
 	m_wheel_check_at_boot = false;
 
-	// TODO: replace K056230 from main gticlub config with a LANC tied to gn680 I/O board
-
 	M68000(config, m_gn680, 32_MHz_XTAL / 2); // 16MHz
 	m_gn680->set_addrmap(AS_PROGRAM, &thunderh_state::gn680_memmap);
+
+	// the main board's LANC is linked to the GN680's
+	m_k056230->set_peer(":gn680_lanc");
+	K056230(config, m_gn680_lanc, 0U);
+	m_gn680_lanc->set_peer(":k056230");
+	m_gn680_lanc->irq_cb().set_inputline(m_gn680, M68K_IRQ_3);
 }
 
 void gticlub_state::slrasslt(machine_config &config)
@@ -1548,8 +1704,8 @@ GAME( 1996, gticlub,    0,        gticlub,  gticlub,  gticlub_state,  empty_init
 GAME( 1996, gticlubu,   gticlub,  gticlub,  gticlub,  gticlub_state,  empty_init,    ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver UAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
 GAME( 1996, gticluba,   gticlub,  gticlub,  gticlub,  gticlub_state,  empty_init,    ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver AAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
 GAME( 1996, gticlubj,   gticlub,  gticlub,  gticlub,  gticlub_state,  empty_init,    ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver JAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1997, thunderh,   0,        thunderh, thunderh, thunderh_state, empty_init,    ROT0, "Konami", "Operation Thunder Hurricane (ver EAA)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1997, thunderhu,  thunderh, thunderh, thunderh, thunderh_state, empty_init,    ROT0, "Konami", "Operation Thunder Hurricane (ver UAA)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1997, thunderh,   0,        thunderh, thunderh, thunderh_state, empty_init,    ROT0, "Konami", "Operation Thunder Hurricane (ver EAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1997, thunderhu,  thunderh, thunderh, thunderh, thunderh_state, empty_init,    ROT0, "Konami", "Operation Thunder Hurricane (ver UAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
 GAME( 1997, slrasslt,   0,        slrasslt, slrasslt, gticlub_state,  empty_init,    ROT0, "Konami", "Solar Assault (ver UAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND ) // Based on Revised code
 GAME( 1997, slrassltj,  slrasslt, slrasslt, slrasslt, gticlub_state,  empty_init,    ROT0, "Konami", "Solar Assault Revised (ver JAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
 GAME( 1997, slrassltj1, slrasslt, slrasslt, slrasslt, gticlub_state,  empty_init,    ROT0, "Konami", "Solar Assault (ver JAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
