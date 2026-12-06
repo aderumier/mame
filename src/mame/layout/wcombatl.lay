@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!--
+license:CC0-1.0
+World Combat linked (4 players) cabinet: the left and right boards' screens
+side by side.
+-->
+<mamelayout version="2">
+	<view name="Linked Cabinet">
+		<screen tag="lboard:screen">
+			<bounds x="0" y="0" width="4" height="3" />
+		</screen>
+		<screen tag="rboard:screen">
+			<bounds x="4" y="0" width="4" height="3" />
+		</screen>
+	</view>
+	<view name="Linked Cabinet (Left Screen Mirrored)">
+		<screen tag="lboard:screen">
+			<bounds x="0" y="0" width="4" height="3" />
+			<orientation flipx="yes" />
+		</screen>
+		<screen tag="rboard:screen">
+			<bounds x="4" y="0" width="4" height="3" />
+		</screen>
+	</view>
+</mamelayout>

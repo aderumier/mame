@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <deque>
+
 
 class k056230_device : public device_t
 {
@@ -19,6 +21,9 @@ public:
 	k056230_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0U);
 
 	auto irq_cb() { return m_irq_cb.bind(); }
+
+	// link to another LANC of the same machine instead of the network
+	void set_peer(const char *tag) { m_peer.set_tag(tag); }
 
 	u8 ram_r(offs_t offset);
 	void ram_w(offs_t offset, u8 data);
@@ -44,6 +49,9 @@ protected:
 	bool link_connected();
 	bool link_receive(u8 *buffer, unsigned size);
 	void link_send(u8 *buffer, unsigned size);
+
+	optional_device<k056230_device> m_peer;
+	std::deque<u8> m_peer_rx;
 
 private:
 	emu_timer *m_tick_timer;
