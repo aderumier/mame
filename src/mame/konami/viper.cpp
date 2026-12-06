@@ -1717,12 +1717,13 @@ viper_board_device::viper_board_device(const machine_config &mconfig, const char
 viper_board_device::viper_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
 	: viper_board(mconfig, VIPER_BOARD, tag, owner, clock)
 {
+	// a bare board (device validation)
+	m_config = &viper_board_device::viper;
+	m_init = &viper_board_device::init_viper;
 }
 
 void viper_board_device::device_add_mconfig(machine_config &config)
 {
-	if (!m_config)
-		throw emu_fatalerror("viper_board_device(%s): no board configuration", tag());
 	(this->*m_config)(config);
 	if (m_lanc_peer)
 		m_lanc->set_peer(m_lanc_peer);
