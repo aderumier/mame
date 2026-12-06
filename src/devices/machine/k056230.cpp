@@ -878,79 +878,203 @@ void k056230_device::send_frame(unsigned data_size)
 }
 
 
+bool k056230_device::link_connected()
+{
+	return m_context->connected();
+}
+
+bool k056230_device::link_receive(u8 *buffer, unsigned size)
+{
+	unsigned const bytes_read = m_context->receive(buffer, size);
+	return (bytes_read != UINT_MAX) && (bytes_read == size);
+}
+
+void k056230_device::link_send(u8 *buffer, unsigned size)
+{
+	m_context->send(buffer, size);
+}
+
+
 /****************************************
  *
  * konami/viper.cpp superset overrides
  *
  ***************************************/
 
+/*
+    The Viper LANC is a ring of up to 8 nodes sharing 8 slots of
+    payload_size() bytes in the LANC RAM. Register 0 holds the mask of the
+    slots this node owns. Writing the control register with bit 3 set
+    sends them around the ring; every node copies the slots it does not own
+    into its RAM, sets their bits in the received mask and raises an IRQ
+    (status bit 4) until the control register is written with bit 1 clear.
+    A node's own slots coming back around the ring complete its send.
+
+    World Combat (two boards, 4 players) owns slot 0 or 1, writes its slot
+    and starts a send every time it has handled a received one, and kicks
+    the ring with control 0x6f when nothing arrived for about a second.
+
+    Received frames wait while control bit 5 (link enable) is clear. The
+    link uses the -comm_* options; frames are 2 header bytes (slot and
+    payload size code) followed by MAX_PAYLOAD bytes. Without a peer the
+    default options connect a node to itself.
+
+    TODO: status bits other than 4, register 4, the CRC/timing of the real
+    link, and a send is assumed to take one link tick.
+*/
+
 k056230_viper_device::k056230_viper_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
 	: k056230_device(mconfig, K056230_VIPER, tag, owner, clock)
 {
 }
 
+void k056230_viper_device::device_start()
+{
+	k056230_device::device_start();
+
+	m_link_timer = timer_alloc(FUNC(k056230_viper_device::link_tick), this);
+
+	save_item(NAME(m_mode));
+	save_item(NAME(m_control));
+	save_item(NAME(m_irq_on));
+	save_item(NAME(m_received));
+	save_item(NAME(m_pending));
+	save_item(NAME(m_send));
+}
+
 void k056230_viper_device::device_reset()
 {
 	k056230_device::device_reset();
+	m_mode = 0;
 	m_control = 0;
-	m_unk[0] = m_unk[1] = 0;
+	m_irq_on = 0;
+	m_received = 0;
+	m_pending = false;
+	m_send = false;
+	m_link_timer->adjust(attotime::from_msec(2), 0, attotime::from_msec(2));
+}
+
+void k056230_viper_device::update_irq()
+{
+	int const state = (m_pending && m_irq_on) ? ASSERT_LINE : CLEAR_LINE;
+	if (state != m_irq_state)
+	{
+		m_irq_state = state;
+		m_irq_cb(state);
+	}
+}
+
+void k056230_viper_device::receive_frame(u8 slot)
+{
+	m_received |= 1 << slot;
+	m_pending = true;
+}
+
+TIMER_CALLBACK_MEMBER(k056230_viper_device::link_tick)
+{
+	u8 *const lanc_ram = &m_ram[0];
+
+	// frames from the ring: copy the slots of other nodes and pass them on
+	// (they wait while the link is off, e.g. during the LANC RAM test at boot)
+	while (BIT(m_control, 5) && link_receive(m_frame, sizeof(m_frame)))
+	{
+		u8 const slot = m_frame[0];
+		unsigned const size = 16U << (m_frame[1] & 7);
+		if ((slot > 7) || (size > MAX_PAYLOAD))
+			continue;
+		if (!BIT(m_mode, slot))
+		{
+			std::copy_n(&m_frame[2], size, &lanc_ram[(slot * size) & 0x1fff]);
+			link_send(m_frame, sizeof(m_frame));
+		}
+		receive_frame(slot);
+	}
+
+	// send this node's slots
+	if (m_send)
+	{
+		m_send = false;
+		unsigned const size = payload_size();
+		bool const connected = link_connected();
+		for (int slot = 0; slot < 8; slot++)
+		{
+			if (!BIT(m_mode, slot))
+				continue;
+			if (!connected || (size > MAX_PAYLOAD))
+			{
+				// nobody else on the ring
+				receive_frame(slot);
+				continue;
+			}
+			m_frame[0] = slot;
+			m_frame[1] = (m_control >> 4) & 7;
+			std::copy_n(&lanc_ram[(slot * size) & 0x1fff], size, &m_frame[2]);
+			std::fill(&m_frame[2 + size], std::end(m_frame), 0);
+			link_send(m_frame, sizeof(m_frame));
+		}
+	}
+
+	update_irq();
 }
 
 void k056230_viper_device::regs_map(address_map &map)
 {
 	map(0x00, 0x00).lw8(
 		NAME([this] (offs_t offset, u8 data) {
-			LOGMASKED(LOG_REG_WRITES, "%s: network_id_w = %02x\n", machine().describe_context(), data);
+			LOGMASKED(LOG_REG_WRITES, "%s: mode_w (owned slots) = %02x\n", machine().describe_context(), data);
+			m_mode = data;
 		})
 	);
 	map(0x01, 0x01).lw8(
 		NAME([this] (offs_t offset, u8 data) {
-			// HACK: more irq bad juju
-			if (!BIT(data, 0))
-			{
-				m_status = 0;
-				m_irq_state = CLEAR_LINE;
-			}
-			else
-			{
-				if (m_irq_enable)
-					m_irq_state = ASSERT_LINE;
-			}
-
-			if (BIT(data, 3))
-				m_status = 0x10;
-
-			m_irq_cb(m_irq_state);
-
-			// TODO: is this readback-able?
+			// bit 0 = start (ring kick), bit 1 = keep IRQ (0 acknowledges it), bit 3 = send,
+			// bits 4-6 = payload size (16 << n bytes)
+			LOGMASKED(LOG_REG_WRITES, "%s: control_w: %02x\n", machine().describe_context(), data);
 			m_control = data;
-			LOGMASKED(LOG_REG_WRITES, "%s: control_w: %02x\n", machine().describe_context(), m_control);
+			if (!BIT(data, 1))
+				m_pending = false;
+			if (BIT(data, 3))
+				m_send = true;
+			update_irq();
 		})
 	);
 	map(0x02, 0x02).lr8(
 		NAME([this] (offs_t offset) {
+			u8 const data = m_pending ? 0x10 : 0x00;
 			if (!machine().side_effects_disabled())
-				LOGMASKED(LOG_REG_READS, "%s: status_r: %02x\n", machine().describe_context(), m_status);
-			return m_status;
+				LOGMASKED(LOG_REG_READS, "%s: status_r: %02x\n", machine().describe_context(), data);
+			return data;
 		})
 	);
-	// TODO: unknown regs
-	map(0x03, 0x04).lrw8(
+	map(0x03, 0x03).lr8(
+		NAME([this] (offs_t offset) {
+			// slots not received since the last read
+			u8 const data = ~m_received;
+			if (!machine().side_effects_disabled())
+			{
+				LOGMASKED(LOG_REG_READS, "%s: missing_r: %02x\n", machine().describe_context(), data);
+				m_received = 0;
+			}
+			return data;
+		})
+	);
+	map(0x04, 0x04).lr8(
 		NAME([this] (offs_t offset) {
 			if (!machine().side_effects_disabled())
-				LOGMASKED(LOG_REG_READS, "%s: unk%d_r\n", machine().describe_context(), offset + 3, m_unk[offset]);
-			return m_unk[offset];
-		}),
+				LOGMASKED(LOG_UNKNOWNS, "%s: unk4_r\n", machine().describe_context());
+			return 0;
+		})
+	);
+	map(0x03, 0x04).lw8(
 		NAME([this] (offs_t offset, u8 data) {
-			LOGMASKED(LOG_REG_WRITES, "%s: unk%d_w %02x\n", machine().describe_context(), offset + 3, m_unk[offset], data);
-			m_unk[offset] = data;
+			LOGMASKED(LOG_UNKNOWNS, "%s: unk%d_w %02x\n", machine().describe_context(), offset + 3, data);
 		})
 	);
 	map(0x05, 0x05).lw8(
 		NAME([this] (offs_t offset, u8 data) {
-			// TODO: should sync if an irq is already there
-			m_irq_enable = bool(BIT(data, 0));
 			LOGMASKED(LOG_REG_WRITES, "%s: irq enable: %02x\n", machine().describe_context(), data);
+			m_irq_on = data & 1;
+			update_irq();
 		})
 	);
 }
