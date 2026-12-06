@@ -3388,7 +3388,12 @@ INPUT_PORTS_END
 INPUT_PORTS_START( wcombat_link_left )
 	PORT_INCLUDE( wcombat4p )
 
+	// the game mirrors the left board's picture on a linked cabinet unless
+	// this is set, and then also ignores the mirror DIP switches
 	PORT_MODIFY("IN4")
+	PORT_DIPNAME( 0x08, 0x00, "Screen Mirroring" )
+	PORT_DIPSETTING( 0x00, "Off" )
+	PORT_DIPSETTING( 0x08, "By Cabinet Side / DIP Switches" )
 	PORT_CONFNAME( 0x10, 0x10, "Linked Cabinet (4 Players)" )
 	PORT_CONFSETTING( 0x00, DEF_STR( No ) )
 	PORT_CONFSETTING( 0x10, DEF_STR( Yes ) )
