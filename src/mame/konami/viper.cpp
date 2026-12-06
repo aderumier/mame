@@ -395,6 +395,7 @@ The golf club acts like a LED gun. PCB power input is 12V.
 #include "cpu/powerpc/ppc.h"
 #include "cpu/upd78k/upd78k4.h"
 #include "machine/ds2430a.h"
+#include "machine/input_merger.h"
 #include "machine/ins8250.h"
 #include "machine/k056230.h"
 #include "machine/pci.h"
@@ -569,9 +570,13 @@ protected:
 	bool ready() const { return m_line_set && m_queue.empty(); }
 	void send(u8 const *data, size_t length);
 
+	// boards sharing a UART tell from its rate which one the game talks to
+	bool line_is_default() const { return !m_line_set || (m_line_divisor == m_divisor); }
+
 private:
 	devcb_write_line m_txd;
 	u32 const m_divisor;                // the rate until the game sets one
+	u32 m_line_divisor = 0;
 	bool m_line_set = false;
 	std::vector<u8> m_queue;
 	size_t m_sent = 0;
@@ -588,6 +593,7 @@ viper_serial_board_device::viper_serial_board_device(const machine_config &mconf
 void viper_serial_board_device::device_start()
 {
 	save_item(NAME(m_line_set));
+	save_item(NAME(m_line_divisor));
 	save_item(NAME(m_queue));
 	save_item(NAME(m_sent));
 }
@@ -613,6 +619,7 @@ void viper_serial_board_device::set_line(u32 divisor, u8 lcr)
 	if (divisor)
 	{
 		set_rate(clock(), divisor * 16);
+		m_line_divisor = divisor;
 		m_line_set = true;
 	}
 }
@@ -913,7 +920,8 @@ private:
 	void reply(u8 const *data, size_t length);
 
 	devcb_write_line m_cts;
-	required_ioport_array<4> m_aim;
+	required_ioport_array<8> m_aim;
+	required_ioport m_cabinet;
 	bool m_escape = false;
 };
 
@@ -926,7 +934,8 @@ namespace {
 wcombat_gun_board_device::wcombat_gun_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
 	: viper_serial_board_device(mconfig, WCOMBAT_GUN_BOARD, tag, owner, clock, 55)
 	, m_cts(*this)
-	, m_aim(*this, "^AIM%u", 0U) // on the main board so the rifles are players 1 and 2
+	, m_aim(*this, "^AIM%u", 0U) // on the main board so the rifles are players 1 to 4
+	, m_cabinet(*this, "^IN4")
 {
 }
 
@@ -946,6 +955,8 @@ void wcombat_gun_board_device::device_reset()
 
 void wcombat_gun_board_device::received(u8 data)
 {
+	if (!line_is_default())
+		return;
 	if (!m_escape && (data == 0xe5))
 	{
 		m_escape = true;
@@ -959,10 +970,12 @@ void wcombat_gun_board_device::received(u8 data)
 
 void wcombat_gun_board_device::request(u8 command)
 {
-	int const gun = command & 3;
-	if (gun > 1)
+	// a linked cabinet's left board polls a second board for players 3 and 4
+	int const board = command & 3;
+	bool const linked = BIT(m_cabinet->read(), 4);
+	if ((board > 1) || ((board == 1) && !linked))
 	{
-		logerror("request %02x for rifle %d\n", command, gun);
+		logerror("request %02x for board %d\n", command, board);
 		return;
 	}
 
@@ -996,8 +1009,8 @@ void wcombat_gun_board_device::request(u8 command)
 			u8 data[6] = { 0, 0, 0, 0, 0x3f, 0x75 };
 			for (int rifle = 0; rifle < 2; rifle++)
 			{
-				u8 const x = m_aim[rifle * 2]->read();
-				u8 const y = m_aim[rifle * 2 + 1]->read();
+				u8 const x = m_aim[board * 4 + rifle * 2]->read();
+				u8 const y = m_aim[board * 4 + rifle * 2 + 1]->read();
 				data[rifle * 2] = x;
 				data[rifle * 2 + 1] = y;
 				if ((x == 0x00) || (x == 0xff) || (y == 0x00) || (y == 0xff))
@@ -1028,6 +1041,161 @@ void wcombat_gun_board_device::reply(u8 const *data, size_t length)
 	if (check == 0xe5)
 		frame.push_back(0xe5);
 	frame.push_back(check);
+	send(frame.data(), frame.size());
+}
+
+
+/*****************************************************************************
+
+    World Combat I/O board (linked cabinets, on the right board's UART B)
+
+    A microcontroller board the right board of a 4 players cabinet talks to
+    at divisor 18 (8N1), on an RS-485 line, so the game receives the bytes
+    it sends before any reply. It sends "aa aa aa 55" many times (for the
+    board to find the rate), "aa aa 00 00" (reset), then frames
+      aa b1 node cmd len payload[len] sum
+    where sum is the byte sum of b1 to the last payload byte; replies are
+    aa b1 node cmd len data[len] sum, a 0xe5 being sent as e5 e5:
+      00, 01, 03  1 status byte (0 = ready)
+      02          16 bytes: the firmware version; the game uploads its own
+                  firmware (command 04) when they differ from its copy
+      47          lamps (payload 1 byte), no data
+      49          16 bytes of inputs
+    TODO: what the 0x49 inputs and 0x47 lamps are, the firmware upload
+
+*****************************************************************************/
+
+class wcombat_io_board_device : public viper_serial_board_device
+{
+public:
+	wcombat_io_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock);
+
+protected:
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+
+	virtual void received(u8 data) override;
+
+private:
+	void request();
+	void reply(u8 const *data, size_t length);
+
+	std::vector<u8> m_frame;
+};
+
+} // anonymous namespace
+
+DEFINE_DEVICE_TYPE_PRIVATE(WCOMBAT_IO_BOARD, wcombat_io_board_device, wcombat_io_board_device, "wcombat_io_board", "World Combat I/O board")
+
+namespace {
+
+wcombat_io_board_device::wcombat_io_board_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
+	: viper_serial_board_device(mconfig, WCOMBAT_IO_BOARD, tag, owner, clock, 18)
+{
+}
+
+void wcombat_io_board_device::device_start()
+{
+	viper_serial_board_device::device_start();
+	save_item(NAME(m_frame));
+}
+
+void wcombat_io_board_device::device_reset()
+{
+	viper_serial_board_device::device_reset();
+	m_frame.clear();
+}
+
+void wcombat_io_board_device::received(u8 data)
+{
+	if (!line_is_default())
+		return;
+
+	// the RS-485 line: the game hears what it sends
+	send(&data, 1);
+
+	// frames start with 0xaa
+	if (m_frame.empty() && (data != 0xaa))
+		return;
+	m_frame.push_back(data);
+
+	if (m_frame.size() == 4)
+	{
+		// sync and reset are four bytes with no reply
+		bool const sync = (m_frame[1] == 0xaa) && (m_frame[2] == 0xaa) && (m_frame[3] == 0x55);
+		bool const reset = (m_frame[1] == 0xaa) && (m_frame[2] == 0x00) && (m_frame[3] == 0x00);
+		if (sync || reset)
+			m_frame.clear();
+	}
+	else if ((m_frame.size() > 5) && (m_frame.size() == 6 + size_t(m_frame[4])))
+	{
+		request();
+		m_frame.clear();
+	}
+	else if (m_frame.size() > 0x20)
+	{
+		m_frame.clear();
+	}
+}
+
+void wcombat_io_board_device::request()
+{
+	u8 const command = m_frame[3];
+	switch (command)
+	{
+	case 0x00: case 0x01: case 0x03:
+		{
+			u8 const data[] = { 0x00 };
+			reply(data, 1);
+		}
+		break;
+
+	case 0x02:
+		{
+			// the firmware the game carries (it ignores byte 4)
+			u8 const data[] = { 0x00, 0x00, 0x06, 0x01, 0x00, 0x01, 0x00, 0x00, 'C', '2', '2', 'D', 0x00, 0x00, 0x06, 0x01 };
+			reply(data, sizeof(data));
+		}
+		break;
+
+	case 0x47:
+		reply(nullptr, 0);
+		break;
+
+	case 0x49:
+		{
+			u8 const data[16] = { };
+			reply(data, sizeof(data));
+		}
+		break;
+
+	default:
+		logerror("unknown command %02x\n", command);
+		break;
+	}
+}
+
+void wcombat_io_board_device::reply(u8 const *data, size_t length)
+{
+	u8 raw[6 + 16];
+	raw[0] = 0xaa;
+	raw[1] = m_frame[1];
+	raw[2] = m_frame[2];
+	raw[3] = m_frame[3];
+	raw[4] = length;
+	std::copy_n(data, length, &raw[5]);
+	u8 sum = 0;
+	for (size_t i = 1; i < 5 + length; i++)
+		sum += raw[i];
+	raw[5 + length] = sum;
+
+	std::vector<u8> frame;
+	for (size_t i = 0; i < 6 + length; i++)
+	{
+		if ((i > 0) && (raw[i] == 0xe5))
+			frame.push_back(0xe5);
+		frame.push_back(raw[i]);
+	}
 	send(frame.data(), frame.size());
 }
 
@@ -1160,7 +1328,8 @@ public:
 		m_rifle_y(*this, "RIFLE_Y"),
 		m_p911_sensor(*this, "sensor"),
 		m_p911_body(*this, "body_sensor"),
-		m_wcombat_gun(*this, "gun_board")
+		m_wcombat_gun(*this, "gun_board"),
+		m_wcombat_io(*this, "io_board")
 	{
 	}
 
@@ -1224,6 +1393,7 @@ private:
 	void viper_map(address_map &map) ATTR_COLD;
 	void viper_ppp_map(address_map &map) ATTR_COLD;
 	void viper_serial_boards_map(address_map &map) ATTR_COLD;
+	void wcombat_map(address_map &map) ATTR_COLD;
 	void omz3d_map(address_map &map) ATTR_COLD;
 
 	TIMER_CALLBACK_MEMBER(epic_global_timer_callback);
@@ -1368,6 +1538,7 @@ protected:
 	optional_device<p911_sensor_device> m_p911_sensor;
 	optional_device<p911_body_sensor_device> m_p911_body;
 	optional_device<wcombat_gun_board_device> m_wcombat_gun;
+	optional_device<wcombat_io_board_device> m_wcombat_io;
 	u8 m_com_lcr[2]{};
 	u16 m_com_divisor[2]{};
 	void serial_boards_duart_w(offs_t offset, u8 data);
@@ -2528,6 +2699,16 @@ void viper_state::viper_map(address_map &map)
 	map(0xfff00000, 0xfff3ffff).rom().region("user1", 0);       // Boot ROM
 }
 
+void viper_state::wcombat_map(address_map &map)
+{
+	viper_serial_boards_map(map);
+	// TODO: board on the left board of a Japanese or Asian linked cabinet: four
+	// channels of 8-bit status/32-bit counters (polled at 0xff600500 + 0xc0 * n)
+	// and 16 KB of RAM, a byte every 8 bytes; the game only tests the RAM at boot
+	map(0xff600000, 0xff61ffff).noprw();
+	map(0xff620000, 0xff63ffff).ram();
+}
+
 void viper_state::viper_serial_boards_map(address_map &map)
 {
 	viper_map(map);
@@ -2555,6 +2736,8 @@ void viper_state::serial_boards_duart_w(offs_t offset, u8 data)
 			m_p911_body->set_line(divisor, lcr);
 		if ((chan == 1) && m_wcombat_gun)
 			m_wcombat_gun->set_line(divisor, lcr);
+		if ((chan == 1) && m_wcombat_io)
+			m_wcombat_io->set_line(divisor, lcr);
 	}
 	m_duart_com->write(offset, data);
 }
@@ -3109,7 +3292,18 @@ INPUT_PORTS_END
 INPUT_PORTS_START( wcombat4p )
 	PORT_INCLUDE( wcombat_common )
 
-	// TODO: check if DIP2 ID selects side as stated by the manual
+	// on a linked (4 players) cabinet SW:2 selects the side, i.e. the LANC slot of this board
+	PORT_MODIFY("IN2")
+	PORT_DIPNAME( 0x04, 0x04, "Mirror Screen Y / Linked Cabinet Side" ) PORT_DIPLOCATION("SW:2")
+	PORT_DIPSETTING( 0x04, "No / Players 1-2" )
+	PORT_DIPSETTING( 0x00, "Yes / Players 3-4" )
+
+	// sensed from the GMC22-PWB(L) LAN board linking the two boards of a 4 players cabinet:
+	// run with -comm_localport/-comm_remotehost/-comm_remoteport set up as a ring between both
+	PORT_MODIFY("IN4")
+	PORT_CONFNAME( 0x10, 0x00, "Linked Cabinet (4 Players)" )
+	PORT_CONFSETTING( 0x00, DEF_STR( No ) )
+	PORT_CONFSETTING( 0x10, DEF_STR( Yes ) )
 
 	// Specifically works in this version only
 	PORT_MODIFY("IN5")
@@ -3125,6 +3319,16 @@ INPUT_PORTS_START( wcombat4p )
 	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
 	PORT_START("AIM3")
 	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(2)
+
+	// players 3 and 4 on a linked cabinet, polled by its left board
+	PORT_START("AIM4")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(3)
+	PORT_START("AIM5")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(3)
+	PORT_START("AIM6")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(4)
+	PORT_START("AIM7")
+	PORT_BIT( 0xff, 0x80, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(25) PORT_KEYDELTA(15) PORT_PLAYER(4)
 INPUT_PORTS_END
 
 INPUT_PORTS_START( xtrial )
@@ -3791,12 +3995,19 @@ void viper_state::viper_p911(machine_config &config)
 void viper_state::viper_wcombat(machine_config &config)
 {
 	viper(config);
-	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::viper_serial_boards_map);
+	m_maincpu->set_addrmap(AS_PROGRAM, &viper_state::wcombat_map);
 
+	// UART B goes to the gun board, or on the right board of a linked
+	// cabinet to the I/O board; the game picks them by the line rate
 	WCOMBAT_GUN_BOARD(config, m_wcombat_gun, XTAL(19'660'800));
+	WCOMBAT_IO_BOARD(config, m_wcombat_io, XTAL(19'660'800));
 	ns16550_device &chan1 = *subdevice<ns16550_device>("duart_com:chan1");
+	input_merger_device &rxd(INPUT_MERGER_ALL_HIGH(config, "uartb_rxd"));
+	rxd.output_handler().set(chan1, FUNC(ns16550_device::rx_w));
 	chan1.out_tx_callback().set(m_wcombat_gun, FUNC(wcombat_gun_board_device::rxd_w));
-	m_wcombat_gun->txd_handler().set(chan1, FUNC(ns16550_device::rx_w));
+	chan1.out_tx_callback().append(m_wcombat_io, FUNC(wcombat_io_board_device::rxd_w));
+	m_wcombat_gun->txd_handler().set(rxd, FUNC(input_merger_device::in_w<0>));
+	m_wcombat_io->txd_handler().set(rxd, FUNC(input_merger_device::in_w<1>));
 	m_wcombat_gun->cts_handler().set(chan1, FUNC(ns16550_device::cts_w));
 }
 
