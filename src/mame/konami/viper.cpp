@@ -1399,6 +1399,7 @@ public:
 		m_workram(*this, "workram"),
 		m_io_ports(*this, "IN%u", 0U),
 		m_analog_input(*this, "AN%u", 0U),
+		m_glove(*this, "GLOVE%u", 0U),
 		m_gun_input(*this, "GUN%u", 0U),
 		m_io_ppp_sensors(*this, "SENSOR%u", 1U),
 		m_dmadac(*this, { "dacr", "dacl" }),
@@ -1604,6 +1605,7 @@ protected:
 	required_shared_ptr<uint64_t> m_workram;
 	required_ioport_array<8> m_io_ports;
 	required_ioport_array<4> m_analog_input;
+	optional_ioport_array<6> m_glove;
 	required_ioport_array<4> m_gun_input;
 	optional_ioport_array<4> m_io_ppp_sensors;
 	required_device_array<dmadac_sound_device, 2> m_dmadac;
@@ -1627,6 +1629,7 @@ protected:
 	optional_device<adc0838_device> m_pad_adc;
 	optional_ioport m_pads;
 	u8 m_pad_drive = 0;
+	u8 m_pad_drive_raw = 0;
 	double m_pad_level[4]{};
 	attotime m_pad_time;
 	void pad_adc_w(u8 data);
@@ -1953,7 +1956,25 @@ uint8_t viper_board<Base>::i2cdr_r(offs_t offset)
 
 			if (m_i2c.rw)
 			{
-				if ((m_i2c.addr_latch & 0xf0) == 0x10)
+				if ((m_i2c.addr_latch & 0xf0) == 0x10 && m_glove[0])
+				{
+					// Mocap Boxing gloves: six sensors on the ADC differential
+					// pairs, 0 at rest.  The game reads CH(2n) - CH(2n + 1) and
+					// when that is 0 (negative) flips ODD/SIGN for the other
+					// polarity, giving a 9-bit 0x100 +/- reading.  Pairs 0 and 2
+					// are the front/back sensors (glove test 1ch, 3ch); pairs 1
+					// and 3 go through a multiplexer switched by 0xffe20000,
+					// which the game flips every frame: the side sensors with 3
+					// written (2ch-H, 4ch-H), the vertical ones with 0 (-L).
+					static const u8 axis[2][4] = { { 0, 4, 2, 5 }, { 0, 1, 2, 3 } };
+					u8 const pair = m_i2c.addr_latch & 3;
+					if (!BIT(m_i2c.addr_latch, 3))
+					{
+						s32 const diff = (s32(m_glove[axis[(m_pad_drive_raw & 3) ? 1 : 0][pair]]->read()) - 0x80) * 2;
+						res = std::clamp<s32>(BIT(m_i2c.addr_latch, 2) ? -diff : diff, 0, 0xff);
+					}
+				}
+				else if ((m_i2c.addr_latch & 0xf0) == 0x10)
 				{
 					// TODO: hackish direct read
 					// What should really happen here is that i2c initiates a transfer with
@@ -3358,20 +3379,24 @@ INPUT_PORTS_START( mocapb )
 	PORT_MODIFY("IN5")
 	PORT_BIT(0x40, IP_ACTIVE_LOW, IPT_UNKNOWN ) // P2 SHT2 (checks and fails serial if pressed)
 
-	// TODO: placeholders, not really IPT_PEDALs and not really PORT_PLAYER(2)
-	PORT_MODIFY("AN0")
-	PORT_BIT( 0xfff, 0x00, IPT_PEDAL ) PORT_NAME("Left Glove Rear-Front") PORT_MINMAX(0x000,0xfff) PORT_SENSITIVITY(50) PORT_KEYDELTA(25) PORT_REVERSE
+	// the glove sensors, centred at rest
+	PORT_START("GLOVE0")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_Y ) PORT_NAME("Left Glove Front/Back") PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(50) PORT_KEYDELTA(10) PORT_PLAYER(1)
 
-	PORT_MODIFY("AN1")
-	PORT_BIT( 0xfff, 0x00, IPT_PEDAL2 ) PORT_NAME("Left Glove Left-Right") PORT_MINMAX(0x000,0xfff) PORT_SENSITIVITY(50) PORT_KEYDELTA(25) PORT_REVERSE
-	// TODO: Left Glove Bottom-Top
+	PORT_START("GLOVE1")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_X ) PORT_NAME("Left Glove Side") PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(50) PORT_KEYDELTA(10) PORT_PLAYER(1)
 
-	PORT_MODIFY("AN2")
-	PORT_BIT( 0xfff, 0x00, IPT_PEDAL ) PORT_NAME("Right Glove Rear-Front") PORT_MINMAX(0x00,0xfff) PORT_SENSITIVITY(50) PORT_KEYDELTA(25) PORT_REVERSE PORT_PLAYER(2)
+	PORT_START("GLOVE2")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_Y ) PORT_NAME("Right Glove Front/Back") PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(50) PORT_KEYDELTA(10) PORT_PLAYER(2)
 
-	PORT_MODIFY("AN3")
-	PORT_BIT( 0xfff, 0x00, IPT_PEDAL2 ) PORT_NAME("Right Glove Left-Right") PORT_MINMAX(0x00,0xfff) PORT_SENSITIVITY(50) PORT_KEYDELTA(25) PORT_REVERSE PORT_PLAYER(2)
-	// TODO: Right Glove Bottom-Top
+	PORT_START("GLOVE3")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_X ) PORT_NAME("Right Glove Side") PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(50) PORT_KEYDELTA(10) PORT_PLAYER(2)
+
+	PORT_START("GLOVE4")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_Z ) PORT_NAME("Left Glove Vertical") PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(50) PORT_KEYDELTA(10) PORT_PLAYER(1)
+
+	PORT_START("GLOVE5")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_Z ) PORT_NAME("Right Glove Vertical") PORT_MINMAX(0x00, 0xff) PORT_SENSITIVITY(50) PORT_KEYDELTA(10) PORT_PLAYER(2)
 INPUT_PORTS_END
 
 INPUT_PORTS_START( sscope_rifle )
@@ -4028,6 +4053,7 @@ void viper_board<Base>::board_start()
 	widescreen_start();
 
 	save_item(NAME(m_pad_drive));
+	save_item(NAME(m_pad_drive_raw));
 	save_item(NAME(m_pad_level));
 	save_item(NAME(m_pad_time));
 	save_item(NAME(m_cf_card_ide));
@@ -4349,6 +4375,7 @@ template <typename Base>
 void viper_board<Base>::pad_drive_w(u8 data)
 {
 	m_pad_drive = data ^ 0x0a;
+	m_pad_drive_raw = data; // Mocap Boxing: the glove multiplexer
 }
 
 template <typename Base>
