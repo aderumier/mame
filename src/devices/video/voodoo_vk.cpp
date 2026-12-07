@@ -238,6 +238,7 @@ struct voodoo_vk::impl : vk3d_context
 	int height = 0;
 	image color[TARGETS];
 	image depth;
+	image narrow_depth;         // the narrow targets' own (their memory has its own aux buffer)
 	VkFramebuffer framebuffers[TARGETS]{};
 	bool color_ready[TARGETS]{};
 	s32 target_width[TARGETS]{};   // image sizes (0: no image)
@@ -262,6 +263,7 @@ struct voodoo_vk::impl : vk3d_context
 	u32 narrow_loads = 0;
 	u32 narrow_resolves = 0;
 	bool depth_ready = false;
+	bool narrow_depth_ready = false;
 	// read-backs: a ring of host copies of colour buffers, shown directly by
 	// the display (frame()) or copied (read()); the one shown last is kept
 	struct readback_entry
@@ -1080,6 +1082,9 @@ bool voodoo_vk::impl::create_targets()
 	if (!create_image(depth, width, height, DEPTH_FORMAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT))
 		return false;
 	depth_ready = false;
+	if (!create_image(narrow_depth, width, height, DEPTH_FORMAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT))
+		return false;
+	narrow_depth_ready = false;
 	for (int i = 0; i < 3; i++)
 	{
 		VkImageView const views[2] = { color[i].view, depth.view };
@@ -1165,6 +1170,7 @@ void voodoo_vk::impl::destroy_targets()
 		destroy_narrow(i);
 	active_narrow = -1;
 	destroy_image(depth);
+	destroy_image(narrow_depth);
 	if (display_framebuffer)
 		vkDestroyFramebuffer(device, display_framebuffer, nullptr);
 	display_framebuffer = VK_NULL_HANDLE;
@@ -1429,7 +1435,8 @@ void voodoo_vk::impl::send_when_due()
 
 void voodoo_vk::impl::begin_pass(VkCommandBuffer cmd, int buffer)
 {
-	int const variant = (color_ready[buffer] ? 0 : 1) | (depth_ready ? 0 : 2);
+	bool &dready = (buffer >= MAIN_TARGETS) ? narrow_depth_ready : depth_ready;
+	int const variant = (color_ready[buffer] ? 0 : 1) | (dready ? 0 : 2);
 	VkClearValue clears[2];
 	clears[0].color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
 	clears[1].depthStencil = { 0.0f, 0 };
@@ -1442,7 +1449,7 @@ void voodoo_vk::impl::begin_pass(VkCommandBuffer cmd, int buffer)
 	pass.pClearValues = clears;
 	vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
 	color_ready[buffer] = true;
-	depth_ready = true;
+	dready = true;
 
 	VkViewport const viewport{ 0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f };
 	vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -2364,8 +2371,8 @@ void voodoo_vk::write_depth(s32 x, s32 scry, u16 value)
 	if (!s.width || (x < 0) || (scry < 0) || (x >= s32(s.rowpixels)) || (scry >= s32(s.rows)))
 		return;
 
-	// the depth image is shared: draw it through whichever copy of a colour
-	// buffer is current (a narrow target is narrower)
+	// the depth image is shared by the main buffers: draw it through whichever
+	// copy of a colour buffer is current (not a narrow target, which has its own)
 	command cmd{};
 	cmd.type = CMD_LFB_DEPTH;
 	cmd.buffer = (s.commands.empty() || (s.commands.back().buffer >= MAIN_TARGETS) || !s.target_width[s.commands.back().buffer]) ? 0 : s.commands.back().buffer;
@@ -2502,8 +2509,10 @@ bool voodoo_vk::impl::create_narrow(int target)
 	s32 const w = s32(n.rowpixels) * scale;
 	if (!create_image(color[target], w, height, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
 		return false;
-	// the depth image is shared: it is larger
-	VkImageView const views[2] = { color[target].view, depth.view };
+	// a depth image of their own (shared by the narrow targets, it is larger):
+	// drawing one between the clear and the scene of the main frame (Police
+	// 911's cabinet monitor) must not overwrite the depth of the main buffers
+	VkImageView const views[2] = { color[target].view, narrow_depth.view };
 	VkFramebufferCreateInfo info{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
 	info.renderPass = passes[0];
 	info.attachmentCount = 2;
