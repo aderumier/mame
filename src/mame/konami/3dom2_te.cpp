@@ -9,11 +9,15 @@
 #include "emu.h"
 #include "3dom2_te.h"
 
+#include "emuopts.h"
+#include "vk3d.h"
+
 #include "3dom2.h"
 
 #include "endianness.h"
 
 #include <cmath>
+#include <map>
 #include <sstream>
 
 //#define VERBOSE 1
@@ -720,6 +724,21 @@ void m2_te_device::device_start()
 	// Allocate PIP RAM
 	m_pipram = std::make_unique<uint32_t[]>(PIP_RAM_WORDS);
 
+	// -hires3d on the GPU
+	int const scale = std::clamp(machine().options().int_value(OPTION_HIRES3D), 1, 16);
+	if ((scale > 1) && strcmp(machine().options().value(OPTION_HIRES3D_RENDERER), "software"))
+	{
+		std::string error;
+		m_vk = m2_te_vk::create(scale, error);
+		if (m_vk)
+		{
+			osd_printf_verbose("%s: hires3d drawn with Vulkan on %s\n", tag(), m_vk->device_name());
+			m_tram_shadow = std::make_unique<uint32_t[]>(TEXTURE_RAM_WORDS);
+		}
+		else
+			osd_printf_verbose("%s: hires3d drawn in software (%s)\n", tag(), error);
+	}
+
 	// Clear our state; TODO: Proper reset values
 	memset(&m_gc, 0, sizeof(m_gc));
 	memset(&m_se, 0, sizeof(m_se));
@@ -790,9 +809,21 @@ void *m2_te_device::list_worker(void *param, int threadid)
 void m2_te_device::start_list()
 {
 	// a list started by a register write of a list runs where it is
+	if (!s_list_worker && m_vk)
+	{
+		// the CPUs may have written texture RAM or filled buffers directly
+		if (memcmp(m_tram_shadow.get(), &m_tram[0], TEXTURE_RAM_WORDS * 4))
+		{
+			memcpy(m_tram_shadow.get(), &m_tram[0], TEXTURE_RAM_WORDS * 4);
+			m_tex_dirty = true;
+		}
+		gpu_check_buffers();
+	}
 	if (s_list_worker || !m_work_queue)
 	{
 		execute();
+		if (!s_list_worker)
+			gpu_submit();
 		return;
 	}
 	sync_list();
@@ -801,6 +832,7 @@ void m2_te_device::start_list()
 	if (!m_work_item)
 	{
 		execute();
+		gpu_submit();
 		return;
 	}
 
@@ -818,6 +850,7 @@ void m2_te_device::sync_list()
 	osd_work_item_release(m_work_item);
 	m_work_item = nullptr;
 	m_sync_timer->adjust(attotime::never);
+	gpu_submit();
 
 	if (m_pending_int)
 	{
@@ -839,6 +872,288 @@ void m2_te_device::sync_list()
 TIMER_CALLBACK_MEMBER(m2_te_device::list_sync)
 {
 	sync_list();
+}
+
+
+/***************************************************************************
+    GPU COPY (mame3d, see 3dom2_te_vk.h)
+***************************************************************************/
+
+namespace {
+
+#include "3dom2_te_vk_shaders/layout.h"
+
+// the comparisons a depth function passes for (GT, EQ, LT), as a
+// VkCompareOp: never, less, equal, less or equal, greater, not equal,
+// greater or equal, always
+u32 compare_op(bool gt, bool eq, bool lt)
+{
+	return (gt ? 4 : 0) | (eq ? 2 : 0) | (lt ? 1 : 0);
+}
+
+u32 float_bits(float value)
+{
+	u32 bits;
+	memcpy(&bits, &value, 4);
+	return bits;
+}
+
+} // anonymous namespace
+
+
+//-------------------------------------------------
+//  gpu_record - a triangle the setup engine is
+//  about to draw, with the state it is drawn in
+//-------------------------------------------------
+
+void m2_te_device::gpu_record(const se_vtx *v1, const se_vtx *v2, const se_vtx *v3, uint32_t wrange)
+{
+	uint32_t const width = m_db.dst_xstride;
+	uint32_t const height = m_db.fbclip & DBFBCLIP_YFBCLIP_MASK;
+	if (!width || !height || (width > 2048) || (height > 2048))
+		return;
+	std::vector<u32> &data = m_batch.data;
+
+	// drawn into a depth buffer as colours (Polystars and Heat of Eleven
+	// clear the depth buffer so): the depth copy is filled with what the
+	// triangle writes, once drawn
+	for (gpu_buffer const &b : m_gpu_buffers)
+		if (b.depth && (b.addr == m_db.dst_baseaddr))
+		{
+			m_depth_fill = true;
+			return;
+		}
+
+	// the buffers, watched for what the CPUs write into them
+	bool const bpp32 = m_db.dst_ctrl & 1;
+	gpu_note_buffer(m_db.dst_baseaddr, width * height * (bpp32 ? 4 : 2), false, bpp32);
+	if (!(m_gc.te_master_mode & TEMASTER_MODE_DZBUF) && (m_db.usergen_ctrl & DBUSERGENCTL_ZBUFEN))
+		gpu_note_buffer(m_db.z_baseaddr, width * height * 2, true, false);
+
+	// texture and PIP RAM as the triangle reads them
+	if (m_tex_dirty || !m_snapshots_valid)
+	{
+		m_tram_snapshot = u32(data.size());
+		data.insert(data.end(), &m_tram[0], &m_tram[0] + TRAM_WORDS);
+		m_pip_snapshot = u32(data.size());
+		data.insert(data.end(), &m_pipram[0], &m_pipram[0] + PIP_WORDS);
+		m_tex_dirty = false;
+		m_snapshots_valid = true;
+		m_last_state_valid = false;
+	}
+
+	// the registers the fragment shader reads
+	uint32_t const master = m_gc.te_master_mode;
+	uint32_t const usergen = m_db.usergen_ctrl;
+	bool const blend = (usergen & DBUSERGENCTL_BLENDEN) && !(master & TEMASTER_MODE_DBLEND);
+	bool const hwblend = blend && (usergen & DBUSERGENCTL_SRCINEN) &&
+			(((m_db.src_mult_cntl & DBSRCMULTCNTL_INSEL_MASK) >> DBSRCMULTCNTL_INSEL_SHIFT) == DBSRCMULTCNTL_INSEL_SRC);
+	uint32_t state[ST_SIZE];
+	state[ST_FLAGS] =
+			((!(master & TEMASTER_MODE_DTEXT) && (m_tm.tex_addr_cntl & TXTADDRCNTL_LOOKUP_EN)) ? SF_TEXTURED : 0) |
+			((master & TEMASTER_MODE_DSHADE) ? SF_DSHADE : 0) |
+			((m_es.es_cntl & ESCNTL_PERSPECTIVEOFF) ? SF_PERSPOFF : 0) |
+			(blend ? SF_BLEND : 0) |
+			(hwblend ? SF_HWBLEND : 0);
+	state[ST_TEX_ADDR] = m_tm.tex_addr_cntl;
+	state[ST_PIP_CNTL] = m_tm.tex_pip_cntl;
+	state[ST_TAB] = m_tm.tex_tab_cntl;
+	state[ST_LOD0 + 0] = m_tm.tex_lod_base0;
+	state[ST_LOD0 + 1] = m_tm.tex_lod_base1;
+	state[ST_LOD0 + 2] = m_tm.tex_lod_base2;
+	state[ST_LOD0 + 3] = m_tm.tex_lod_base3;
+	state[ST_UVMAX] = m_tm.uv_max;
+	state[ST_UVMASK] = m_tm.uv_mask;
+	state[ST_EXPTYPE] = m_tm.tex_exptype;
+	state[ST_SRCCONST + 0] = m_tm.tex_srcconst0;
+	state[ST_SRCCONST + 1] = m_tm.tex_srcconst1;
+	state[ST_SRCCONST + 2] = m_tm.tex_srcconst2;
+	state[ST_SRCCONST + 3] = m_tm.tex_srcconst3;
+	state[ST_TRAM] = m_tram_snapshot;
+	state[ST_PIP] = m_pip_snapshot;
+	state[ST_USERGEN] = usergen;
+	state[ST_DISCARD] = m_db.discard_ctrl;
+	state[ST_FBCLIP] = m_db.fbclip;
+	state[ST_XWINCLIP] = m_db.x_winclip;
+	state[ST_YWINCLIP] = m_db.y_winclip;
+	state[ST_TXTMULT] = m_db.txt_mult_cntl;
+	state[ST_SRCMULT] = m_db.src_mult_cntl;
+	state[ST_TXTCOEF0] = m_db.txt_coef_const0;
+	state[ST_TXTCOEF1] = m_db.txt_coef_const1;
+	state[ST_SRCCOEF0] = m_db.src_coef_const0;
+	state[ST_SRCCOEF1] = m_db.src_coef_const1;
+	state[ST_CONSTIN] = m_db.const_in;
+	state[ST_SRCALPHA] = m_db.src_alpha_ctrl;
+	state[ST_DSTALPHA] = m_db.dst_alpha_ctrl;
+	state[ST_DSTACONST] = m_db.dst_alpha_const;
+	state[ST_SSBDSB] = m_db.ssbdsb_ctrl;
+	state[ST_ALU] = m_db.alu_ctrl;
+	if (!m_last_state_valid || memcmp(state, m_last_state, sizeof(state)))
+	{
+		m_last_state_offset = u32(data.size());
+		data.insert(data.end(), state, state + ST_SIZE);
+		m_batch.states.push_back(m_last_state_offset);
+		memcpy(m_last_state, state, sizeof(state));
+		m_last_state_valid = true;
+	}
+
+	// the fixed-function state: depth test and writes, colour writes, blend
+	u32 key = 0;
+	bool pixout = true;
+	if (!(master & TEMASTER_MODE_DZBUF) && (usergen & DBUSERGENCTL_ZBUFEN))
+	{
+		uint32_t const zc = m_db.z_ctrl;
+		bool const pgt = zc & 0x01, peq = zc & 0x04, plt = zc & 0x10;
+		bool const bgt = zc & 0x02, beq = zc & 0x08, blt = zc & 0x20;
+		bool const bufout = (bgt || beq || blt) && (usergen & DBUSERGENCTL_ZOUTEN);
+		pixout = pgt || peq || plt;
+		key |= pixout ? compare_op(pgt, peq, plt) : compare_op(bgt, beq, blt);
+		if (bufout)
+			key |= m2_te_vk::KEY_DEPTH_WRITE;
+	}
+	else
+		key |= compare_op(true, true, true);
+	if (pixout && (m_db.supergen_ctrl & DBSUPERGENCTL_DESTOUTEN))
+	{
+		// write enables: alpha, red, green, blue
+		// VkColorComponentFlags: R 1, G 2, B 4, A 8
+		u32 const mask = ((usergen & 4) ? 1 : 0) | ((usergen & 2) ? 2 : 0) | ((usergen & 1) ? 4 : 0) | ((usergen & 8) ? 8 : 0);
+		key |= mask << m2_te_vk::KEY_WRITE_SHIFT;
+	}
+	if (hwblend)
+	{
+		uint32_t const op = (m_db.alu_ctrl & DBALUCNTL_ALUOP_MASK) >> DBALUCNTL_ALUOP_SHIFT;
+		key |= m2_te_vk::KEY_BLEND | (u32(!(op & 4) ? 0 : ((op & 2) ? 2 : 1)) << m2_te_vk::KEY_OP_SHIFT);
+	}
+
+	// the triangle record
+	u32 const record = u32(data.size());
+	data.resize(record + GR_SIZE);
+	u32 *const r = &data[record];
+	r[GR_STATE] = m_last_state_offset;
+	r[GR_DSCALE] = float_bits(float(1 << (3 * wrange)));
+	const se_vtx *const verts[3] = { v1, v2, v3 };
+	for (int i = 0; i < 3; i++)
+	{
+		u32 *const v = &r[GR_VERTS + i * GV_SIZE];
+		v[GV_X] = float_bits(verts[i]->x);
+		v[GV_Y] = float_bits(verts[i]->y);
+		v[GV_R] = float_bits(verts[i]->r);
+		v[GV_G] = float_bits(verts[i]->g);
+		v[GV_B] = float_bits(verts[i]->b);
+		v[GV_A] = float_bits(verts[i]->a);
+		v[GV_W] = float_bits(verts[i]->w);
+		v[GV_UW] = float_bits(verts[i]->uw);
+		v[GV_VW] = float_bits(verts[i]->vw);
+	}
+
+	// one draw for the triangles that follow each other in the same buffers
+	// and state
+	if (!m_batch.draws.empty())
+	{
+		m2_te_vk::batch::draw &d = m_batch.draws.back();
+		if ((d.type == m2_te_vk::batch::TRIANGLES) && (d.dst == m_db.dst_baseaddr) && (d.zbase == m_db.z_baseaddr) && (d.width == width) && (d.height == height) &&
+				(d.key == key) && (d.first + d.count * GR_SIZE == record))
+		{
+			d.count++;
+			return;
+		}
+	}
+	m_batch.draws.push_back({ m2_te_vk::batch::TRIANGLES, m_db.dst_baseaddr, m_db.z_baseaddr, width, height, key, record, 1 });
+}
+
+
+//-------------------------------------------------
+//  gpu_submit - hand the triangles recorded to
+//  the renderer (emulation thread)
+//-------------------------------------------------
+
+void m2_te_device::gpu_submit()
+{
+	if (!m_vk || m_batch.empty())
+		return;
+	m_vk->submit(m_batch);
+	m_batch.clear();
+	m_snapshots_valid = false;
+	m_last_state_valid = false;
+}
+
+
+//-------------------------------------------------
+//  watching the buffers: the CPUs may fill them
+//  between lists (Polystars and Heat of Eleven
+//  clear the depth buffer so), which the copies
+//  must follow
+//-------------------------------------------------
+
+void m2_te_device::gpu_note_buffer(uint32_t addr, uint32_t bytes, bool depth, bool bpp32)
+{
+	for (gpu_buffer &b : m_gpu_buffers)
+		if ((b.addr == addr) && (b.depth == depth))
+		{
+			b.bytes = std::max(b.bytes, bytes);
+			b.bpp32 = bpp32;
+			return;
+		}
+	gpu_buffer b;
+	b.addr = addr;
+	b.bytes = bytes;
+	b.depth = depth;
+	b.bpp32 = bpp32;
+	m_gpu_buffers.push_back(b);
+}
+
+
+uint64_t m2_te_device::gpu_hash(gpu_buffer const &b)
+{
+	// every 16th word: a fill changes them
+	uint64_t hash = 0;
+	for (uint32_t offs = 0; offs + 4 <= b.bytes; offs += 64)
+		hash = (hash ^ m_bda->read_bus32(b.addr + offs)) * 0x100000001b3ULL;
+	return hash;
+}
+
+
+void m2_te_device::gpu_list_end()
+{
+	for (gpu_buffer &b : m_gpu_buffers)
+	{
+		b.hash = gpu_hash(b);
+		b.hashed = true;
+	}
+}
+
+
+void m2_te_device::gpu_check_buffers()
+{
+	for (gpu_buffer &b : m_gpu_buffers)
+	{
+		if (!b.hashed || (gpu_hash(b) == b.hash))
+			continue;
+
+		// changed since the last list: a fill of one value is a clear
+		uint32_t const first = m_bda->read_bus32(b.addr);
+		bool uniform = b.bpp32 || ((first >> 16) == (first & 0xffff));
+		for (uint32_t offs = 4; uniform && (offs + 4 <= b.bytes); offs += 4)
+			uniform = m_bda->read_bus32(b.addr + offs) == first;
+		b.hashed = false;
+		if (!uniform)
+			continue;
+		u32 value;
+		if (b.depth)
+		{
+			float const depth = float(first & 0xffff) / 65536.0f;
+			memcpy(&value, &depth, 4);
+		}
+		else if (b.bpp32)
+			value = 0xff000000 | (first & 0x00ffffff);
+		else
+		{
+			uint32_t const p = first & 0xffff;
+			value = 0xff000000 | (pal5bit((p >> 10) & 0x1f) << 16) | (pal5bit((p >> 5) & 0x1f) << 8) | pal5bit(p & 0x1f);
+		}
+		m_batch.draws.push_back({ b.depth ? m2_te_vk::batch::CLEAR_DEPTH : m2_te_vk::batch::CLEAR_COLOR, b.addr, 0, 0, 0, value, 0, 0 });
+	}
 }
 
 
@@ -974,6 +1289,7 @@ void m2_te_device::write(offs_t offset, uint32_t data)
 			if (reg < 0x400 / 4)
 			{
 				m_pipram[reg] = data;
+				m_tex_dirty = true;
 				return;
 			}
 			else if ((reg - 0x400 / 4) < sizeof(m_tm) / 4)
@@ -1340,6 +1656,9 @@ void m2_te_device::setup_triangle(uint32_t flags)
 			wrange = 3;
 	}
 
+	if (m_vk)
+		gpu_record(v1, v2, v3, wrange);
+
 	// Calculate the coordinate deltas
 	float x12 = v1->x - v2->x;
 	float x23 = v2->x - v3->x;
@@ -1513,6 +1832,24 @@ void m2_te_device::setup_triangle(uint32_t flags)
 
 	// Proceed to walk the edges
 	walk_edges(wrange);
+
+	// a triangle drawn into a depth buffer: its value, at its middle
+	if (m_depth_fill)
+	{
+		m_depth_fill = false;
+		int32_t const cx = int32_t((v1->x + v2->x + v3->x) / 3.0f);
+		int32_t const cy = int32_t((v1->y + v2->y + v3->y) / 3.0f);
+		if ((cx >= 0) && (cy >= 0))
+		{
+			uint16_t const value = m_bda->read_bus16(m_db.dst_baseaddr + (cy * m_db.dst_xstride + cx) * 2);
+			float const depth = float(value) / 65536.0f;
+			u32 bits;
+			memcpy(&bits, &depth, 4);
+			auto &draws = m_batch.draws;
+			if (draws.empty() || (draws.back().type != m2_te_vk::batch::CLEAR_DEPTH) || (draws.back().dst != m_db.dst_baseaddr) || (draws.back().key != bits))
+				draws.push_back({ m2_te_vk::batch::CLEAR_DEPTH, m_db.dst_baseaddr, 0, 0, 0, bits, 0, 0 });
+		}
+	}
 }
 
 static inline bool ins(bool lr, int32_t v)
@@ -3539,6 +3876,8 @@ void m2_te_device::execute()
 	logerror("Z writes: %u\n", g_statistics[STAT_ZBUFFER_STORES]);
 	logerror("Total: %u cycles (%fusec)\n", total_cycles, clocks_to_attotime(total_cycles).as_double()*1.0e6);
 #endif
+	if (m_vk)
+		gpu_list_end();
 	if (s_list_worker)
 	{
 		m_pending_cycles = total_cycles;
@@ -3587,6 +3926,7 @@ uint32_t m2_te_device::read_tram32(offs_t address) const
 
 void m2_te_device::write_tram8(offs_t address, uint8_t data)
 {
+	m_tex_dirty = true;
 	assert(address <= TEXTURE_RAM_WORDS * 4);
 
 	uint8_t *ptr = reinterpret_cast<uint8_t *>(&m_tram[0]) + address;//BYTE8_XOR_BE(address);
@@ -3595,6 +3935,7 @@ void m2_te_device::write_tram8(offs_t address, uint8_t data)
 
 void m2_te_device::write_tram16(offs_t address, uint16_t data)
 {
+	m_tex_dirty = true;
 	assert(address < TEXTURE_RAM_WORDS * 4);
 
 	uint8_t *ptr = reinterpret_cast<uint8_t *>(&m_tram[0]) + WORD2_XOR_BE(address);
@@ -3603,6 +3944,7 @@ void m2_te_device::write_tram16(offs_t address, uint16_t data)
 
 void m2_te_device::write_tram32(offs_t address, uint32_t data)
 {
+	m_tex_dirty = true;
 	address &= TEXTURE_RAM_BYTEMASK;
 
 	uint8_t *ptr = reinterpret_cast<uint8_t *>(&m_tram[0]) + address;//DWORD_XOR_BE(address);
@@ -3641,6 +3983,7 @@ uint32_t m2_te_device::read_pipram32(offs_t address) const
 
 void m2_te_device::write_pipram32(offs_t address, uint32_t data)
 {
+	m_tex_dirty = true;
 	address &= PIP_RAM_BYTEMASK;
 
 	uint8_t *ptr = reinterpret_cast<uint8_t *>(&m_pipram[0]) + address;//DWORD_XOR_BE(address);
@@ -3826,6 +4169,7 @@ void m2_te_device::load_texture()
 							oldval |= dst_val << shift;
 
 							m_tram[(dst_addr >> 3) >> 2] = oldval;
+							m_tex_dirty = true;
 
 							//src_addr += src_bits;
 							dst_addr += dst_bits;

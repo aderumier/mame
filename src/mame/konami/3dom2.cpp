@@ -808,6 +808,8 @@ void m2_vdu_device::device_start()
 	m_vstart = visarea.min_y;
 	m_vtotal = visarea.max_y + 1;
 
+	m_hires = std::make_unique<hires3d_output>(*m_screen);
+
 	// Register state for saving
 	save_item(NAME(m_vint));
 	save_item(NAME(m_vdc0));
@@ -1231,6 +1233,10 @@ uint32_t m2_vdu_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 	// Processing begins at VSYNC
 	uint32_t v = 0;
 
+	// the frame buffer lines shown, for the GPU copy (one DMA block)
+	m2_te_vk::display shown{};
+	int dma_blocks = 0;
+
 	// Process VDLs until all lines are exhausted
 	while (v < m_vtotal)
 	{
@@ -1299,6 +1305,17 @@ uint32_t m2_vdu_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 		{
 			bool hdouble = m_avdi & VDU_AVDI_HDOUBLE ? true : false;
 			bool vdouble = m_avdi & VDU_AVDI_VDOUBLE ? true : false;
+			if (lines > 0)
+			{
+				shown.addr = lower;
+				shown.x = (m_avdi & VDU_AVDI_HSTART_MASK) >> VDU_AVDI_HSTART_SHIFT;
+				shown.y = v;
+				shown.width = (m_avdi & VDU_AVDI_HWIDTH_MASK) >> VDU_AVDI_HWIDTH_SHIFT;
+				shown.lines = lines;
+				shown.hmul = hdouble ? 2 : 1;
+				shown.vmul = vdouble ? 2 : 1;
+				dma_blocks++;
+			}
 //          bool onevintdis = m_vdli & VDU_VDLI_ONEVINTDIS ? true : false;
 
 			uint32_t srclower = lower;
@@ -1339,6 +1356,35 @@ uint32_t m2_vdu_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 
 		// Jump to the next VDL
 		addr = next;
+	}
+
+	// -hires3d: the GPU's copy of the frame buffer shown, if it has one
+	if (m_hires->active())
+	{
+		m2_te_vk *const vk = m_bda->te().vulkan();
+		if (vk && (dma_blocks == 1))
+		{
+			bitmap_rgb32 *frame = nullptr;
+			int const result = vk->update(cliprect, screen.visible_area(), shown, frame);
+			if (result > 0)
+			{
+				if (frame)
+				{
+					m_hires->use_frame(*frame, [this] () { if (m2_te_vk *const vk = static_cast<m2_bda_device *>(owner())->te().vulkan()) vk->frame_ready(); }, vk->shared_texture(frame));
+					m_hires->frame_done(cliprect);
+				}
+				return 0;
+			}
+			if (result < 0)
+			{
+				osd_printf_warning("m2: Vulkan failed, hires3d continues in software\n");
+				m_bda->te().vulkan_failed();
+			}
+		}
+
+		// the native frame magnified
+		m_hires->upscale(bitmap, m_hires->frame_bitmap(), cliprect, false);
+		m_hires->frame_done(cliprect);
 	}
 
 	return 0;

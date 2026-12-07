@@ -19,6 +19,7 @@
 #include "cpu/powerpc/ppc.h"
 
 #include "screen.h"
+#include "hires3d.h"
 
 
 #define M2_BAD_TIMING       0       // HACK
@@ -140,6 +141,7 @@ public:
 
 	// Interface
 	uint32_t cpu_id_r(address_space &space);
+	m2_te_device &te() const { return *m_te; }
 	void cpu_id_w(address_space &space, uint32_t data);
 
 	uint8_t read_bus8(offs_t offset);
@@ -408,6 +410,7 @@ private:
 
 	// Internal stuff
 	required_device<screen_device> m_screen;
+	std::unique_ptr<hires3d_output> m_hires;    // -hires3d (mame3d)
 	emu_timer           *m_vint0_timer;
 	emu_timer           *m_vint1_timer;
 	devcb_write_line    m_vint0_int_handler;

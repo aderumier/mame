@@ -101,6 +101,7 @@
 	X(vkCmdBeginQuery) \
 	X(vkCmdEndQuery) \
 	X(vkCmdClearColorImage) \
+	X(vkCmdBlitImage) \
 	X(vkCmdBeginRenderPass) \
 	X(vkCmdEndRenderPass) \
 	X(vkCmdBindPipeline) \

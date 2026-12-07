@@ -10,6 +10,10 @@
 
 #pragma once
 
+#include "3dom2_te_vk.h"
+
+#include <memory>
+
 /***************************************************************************
     FORWARD DECLARATIONS
 ***************************************************************************/
@@ -36,6 +40,11 @@ public:
 	void write(offs_t offset, uint32_t data);
 
 	uint32_t *tram_ptr() const { return &m_tram[0]; }
+
+	// with -hires3d on the GPU: the renderer of the lists' triangles (the
+	// display shows its copies of the frame buffers)
+	m2_te_vk *vulkan() const { return m_vk.get(); }
+	void vulkan_failed() { m_vk.reset(); }
 
 	enum te_reg_wmode
 	{
@@ -428,6 +437,34 @@ private:
 
 	std::unique_ptr<uint32_t[]> m_pipram;
 	std::unique_ptr<uint32_t[]> m_tram;
+
+	// GPU copy (mame3d): the triangles of the list being run are recorded
+	// with the state they are drawn in, and handed over at synchronisation
+	void gpu_record(const se_vtx *v1, const se_vtx *v2, const se_vtx *v3, uint32_t wrange);
+	void gpu_submit();
+	std::unique_ptr<m2_te_vk> m_vk;
+	m2_te_vk::batch m_batch;
+	bool m_tex_dirty = true;                // texture or PIP RAM changed since recorded
+	bool m_depth_fill = false;              // the triangle drawn is into a depth buffer
+	uint32_t m_tram_snapshot = 0;           // offsets in the batch, if recorded
+	uint32_t m_pip_snapshot = 0;
+	bool m_snapshots_valid = false;
+	std::unique_ptr<uint32_t[]> m_tram_shadow; // what the CPUs saw at the last list
+	struct gpu_buffer
+	{
+		uint32_t addr, bytes;
+		bool depth, bpp32;
+		uint64_t hash = 0;          // sampled, after the last list
+		bool hashed = false;
+	};
+	std::vector<gpu_buffer> m_gpu_buffers;  // the frame and depth buffers drawn
+	void gpu_note_buffer(uint32_t addr, uint32_t bytes, bool depth, bool bpp32);
+	uint64_t gpu_hash(gpu_buffer const &b);
+	void gpu_list_end();
+	void gpu_check_buffers();
+	uint32_t m_last_state[40]{};
+	uint32_t m_last_state_offset = 0;
+	bool m_last_state_valid = false;
 };
 
 DECLARE_DEVICE_TYPE(M2_TE, m2_te_device)

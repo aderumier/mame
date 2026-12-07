@@ -1532,3 +1532,38 @@ known).
   exe), pictures correct. Voodoo games run 60 s at x2 without error:
   roadburn, calspeed, sf2049, sfrush, thrild2, gticlub2, racingj,
   thrilld.
+
+### Continued, 2026-12-07: Konami M2 Triangle Engine on Vulkan (`3dom2_te_vk`)
+
+- The software Triangle Engine still draws every list into main RAM (the
+  CPUs and anything reading the frame buffer stay exact). With `-hires3d`,
+  the list thread also records each triangle (vertices as the setup engine
+  truncated them, colours 0-255, 1/w, u/w, v/w), a state record (texture
+  mapper and destination blender registers) and, when they change,
+  snapshots of the texture RAM (4096 words) and PIP RAM (256 words); the
+  batch goes to the renderer at each synchronisation point
+  (`sync_list`). CPU writes to texture RAM are found by comparing it with a
+  shadow at each list start.
+- The GPU keeps a colour image per frame buffer address and a depth image
+  per depth buffer address, at the high resolution. `tri.frag` ports the
+  texture mapper (texel formats, PIP, point/bilinear), the texture blender
+  and the destination blender; blending with the frame buffer is
+  fixed-function dual-source blending (output 0 = texture term, output 1 =
+  frame buffer coefficient, ALU add/subtract). Depth is 1/w (16 bits in
+  RAM: the 8^wrange setup scaling is undone before it is stored).
+- Polystars and Heat of Eleven clear the depth buffer by drawing into it
+  as a colour buffer: such triangles become depth clears with the value
+  the software engine wrote. Uniform CPU fills of the buffers (sampled
+  checksum after each list) become clears too.
+- The hardware samples at the pixel's top left corner: attributes are
+  interpolated half an image pixel up and left, and 2D images (one texel
+  per frame buffer pixel, upright) are sampled at the native pixel's corner
+  (bilinear between their texels showed seams and fringes).
+- The VDU shows the GPU copy of the frame buffer its display list shows
+  (one DMA block; placed and pixel doubled by a blit into a display image,
+  then read back or shared with bgfx); otherwise the native frame,
+  magnified. Same-frame comparisons with the native picture (polystar,
+  totlvice, heatof11) match. Not done: blend modes reading the frame
+  buffer colour as a coefficient, boolean ALU ops, final shifts with the
+  hardware blend, split depth test/write conditions, dithering, several
+  display list blocks.
