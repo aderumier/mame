@@ -33,6 +33,7 @@ public:
 	auto stall_callback() { return m_generic_voodoo.lookup()->stall_callback(); }
 	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 	hires3d_output *hires() { return m_generic_voodoo->hires(); }
+	void native_frame_needed() { m_generic_voodoo->native_frame_needed(); }
 
 	u32 vga_r(offs_t offset, u32 mem_mask = ~0);
 	void vga_w(offs_t offset, u32 data, u32 mem_mask = ~0);

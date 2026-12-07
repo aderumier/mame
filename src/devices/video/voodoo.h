@@ -424,6 +424,10 @@ public:
 	// the driver can magnify the 2D it draws over the 3D into it
 	virtual hires3d_output *hires() { return nullptr; }
 
+	// the driver uses the native frame update() draws (the picture of a
+	// second screen, say): with -hires3d it must not be left to the GPU
+	virtual void native_frame_needed() { }
+
 protected:
 	// internal construction
 	generic_voodoo_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock, voodoo::voodoo_model model);
@@ -514,6 +518,7 @@ public:
 		m_hires_overlaid = true;
 		return ((m_hires_scale > 1) && m_hires->active()) ? m_hires.get() : nullptr;
 	}
+	virtual void native_frame_needed() override { hires_native_read(); }
 
 protected:
 	// device-level overrides
