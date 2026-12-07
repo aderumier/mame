@@ -9,7 +9,9 @@
 #include "emu.h"
 #include "midzeus.h"
 
+#include "emuopts.h"
 #include "input.h" // for video debug keys
+#include "vk3d.h"
 #include "video/rgbutil.h"
 
 #include "endianness.h"
@@ -267,6 +269,62 @@ void midzeus_state::video_start()
 
 	// HACK
 	m_is_mk4b = strcmp(machine().system().name, "mk4b") == 0;
+
+	// -hires3d: on the GPU unless -hires3d_renderer is software
+	m_hires = std::make_unique<hires3d_output>(*m_screen);
+	if ((m_hires->scale() > 1) && (strcmp(machine().options().value(OPTION_HIRES3D_RENDERER), "software") != 0))
+	{
+		std::string error;
+		m_vk = midzeus_vk::create(m_hires->scale(), m_waveram[1].get(), m_waveram[0].get(), error);
+		if (m_vk)
+			osd_printf_verbose("midzeus: hires3d drawn with Vulkan on %s\n", m_vk->device_name());
+		else
+			osd_printf_verbose("midzeus: hires3d drawn in software (%s)\n", error);
+	}
+}
+
+
+void midzeus_state::device_post_load()
+{
+	driver_device::device_post_load();
+	if (m_vk)
+		m_vk->resync();
+}
+
+
+void midzeus_state::vk_fill(const rectangle &clip, const poly_vertex *vert, uint16_t color, uint16_t depth)
+{
+	// render_poly_solid_fixedz on the GPU
+	midzeus_vk::state st{};
+	st.mode = midzeus_vk::MODE_FILL;
+	st.solidcolor = color;
+	st.zoffset = depth;
+	st.depth_write = true;
+	midzeus_vk::vertex v[4];
+	for (int i = 0; i < 4; i++)
+	{
+		v[i].x = vert[i].x;
+		v[i].y = vert[i].y;
+		v[i].p[0] = v[i].p[1] = v[i].p[2] = 0.0f;
+	}
+	m_vk->polygon(st, waveram_block(m_zeus_renderbase, 1) * 2, clip, 4, v);
+}
+
+
+void midzeus_state::hires_software_frame(const bitmap_ind16 &bitmap, const rectangle &cliprect)
+{
+	// the native frame magnified
+	int const scale = m_hires->scale();
+	bitmap_rgb32 &hires = m_hires->frame_bitmap();
+	rectangle const hclip = m_hires->scaled(cliprect);
+	for (int y = hclip.top(); y <= hclip.bottom(); y++)
+	{
+		uint16_t const *const src = &bitmap.pix(y / scale);
+		uint32_t *const dst = &hires.pix(y);
+		for (int x = hclip.left(); x <= hclip.right(); x++)
+			dst[x] = m_palette->pen_color(src[x / scale]);
+	}
+	m_hires->frame_done(cliprect);
 }
 
 
@@ -327,6 +385,29 @@ uint32_t midzeus_state::screen_update(screen_device &screen, bitmap_ind16 &bitma
 	else // normal update case
 	{
 		const void *base = waveram1_ptr_from_expanded_addr(m_zeusbase[0xcc]);
+		bool const hires_active = m_hires->active();
+		if (hires_active && m_vk)
+		{
+			// on the GPU: the rows shown read back or copied into a texture
+			// of the display, the frame shown from there
+			bitmap_rgb32 *frame = nullptr;
+			if (m_vk->update(waveram_block(base, 1) * 2, cliprect, screen.visible_area(), frame))
+			{
+				if (frame)
+				{
+					m_hires->use_frame(*frame, [this] () { if (m_vk) m_vk->frame_ready(); }, m_vk->shared_texture(frame));
+					m_hires->frame_done(cliprect);
+				}
+
+				// the frame replaces the native bitmap
+				return 0;
+			}
+
+			// the GPU failed: continue from the native frame buffer
+			osd_printf_warning("midzeus: Vulkan failed, hires3d continues in software\n");
+			m_vk.reset();
+		}
+
 		int const xoffs = screen.visible_area().min_x;
 		for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
 		{
@@ -334,6 +415,8 @@ uint32_t midzeus_state::screen_update(screen_device &screen, bitmap_ind16 &bitma
 			for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
 				dest[x] = WAVERAM_READPIX(base, y, x - xoffs) & 0x7fff;
 		}
+		if (hires_active)
+			hires_software_frame(bitmap, cliprect);
 	}
 
 
@@ -664,7 +747,11 @@ void midzeus_state::zeus_register_update(offs_t offset)
 					if (m_zeusbase[0xb6] & 0x80000000)
 						dest = waveram1_ptr_from_expanded_addr(m_zeusbase[0xb4]);
 					else
+					{
 						dest = waveram0_ptr_from_expanded_addr(m_zeusbase[0xb4]);
+						if (m_vk)
+							m_vk->waveram_written(waveram_block(dest, 0) * 8);
+					}
 
 					if (m_zeusbase[0xb6] & 0x00100000)
 						WAVERAM_WRITE16(dest, 0, m_zeusbase[0xb0]);
@@ -674,6 +761,12 @@ void midzeus_state::zeus_register_update(offs_t offset)
 						WAVERAM_WRITE16(dest, 2, m_zeusbase[0xb2]);
 					if (m_zeusbase[0xb6] & 0x00800000)
 						WAVERAM_WRITE16(dest, 3, m_zeusbase[0xb2] >> 16);
+					if (m_vk && (m_zeusbase[0xb6] & 0x80000000))
+					{
+						// the block as the polygons drawn so far left it
+						m_poly->wait("frame write");
+						m_vk->frame_written(waveram_block(dest, 1));
+					}
 					if (m_zeusbase[0xb6] & 0x00020000)
 						m_zeusbase[0xb4]++;
 				}
@@ -921,6 +1014,15 @@ int midzeus_state::zeus_fifo_process(const uint32_t *data, int numwords)
 				for (int y = m_zeus_cliprect.min_y; y <= m_zeus_cliprect.max_y; y++)
 					for (int x = m_zeus_cliprect.min_x; x <= m_zeus_cliprect.max_x; x++)
 						waveram_plot_depth(y, x, 0, 0x7fff);
+				if (m_vk)
+				{
+					poly_vertex vert[4];
+					vert[0].x = vert[3].x = float(m_zeus_cliprect.min_x);
+					vert[1].x = vert[2].x = float(m_zeus_cliprect.max_x + 1);
+					vert[0].y = vert[1].y = float(m_zeus_cliprect.min_y);
+					vert[2].y = vert[3].y = float(m_zeus_cliprect.max_y + 1);
+					vk_fill(m_zeus_cliprect, vert, 0, 0x7fff);
+				}
 			}
 			else
 			{
@@ -1214,6 +1316,55 @@ void midzeus_renderer::zeus_draw_quad(int long_fmt, const uint32_t *databuffer, 
 	extra.transcolor = ((ctrl_word >> 16) & 1) ? 0 : 0x100;
 	extra.palbase = m_state.waveram0_ptr_from_block_addr(m_state.m_zeus_palbase);
 
+	if (m_state.m_vk)
+	{
+		// the same polygon on the GPU
+		midzeus_vk::state st{};
+		st.mode = ((ctrl_word & 0x000c0000) == 0x000c0000) ? midzeus_vk::MODE_SOLID : midzeus_vk::MODE_TEXTURE;
+		if (ctrl_word & 0x01000000)
+		{
+			uint32_t const tex_type = (texdata >> 16) & 3;
+			bool const bits8 = texdata & 0x00200000;
+			st.texel_format = (tex_type == 1) ? (bits8 ? midzeus_vk::TEXEL_8BIT : midzeus_vk::TEXEL_4BIT) : (bits8 ? midzeus_vk::TEXEL_8BIT_ALT : midzeus_vk::TEXEL_4BIT_ALT);
+			st.texbase = m_state.waveram_block(extra.texbase, 0) * 8;
+			st.texwidth = extra.texwidth;
+			st.voffset = extra.voffset;
+		}
+		else if (st.mode == midzeus_vk::MODE_TEXTURE)
+		{
+			// no texture given: the texels of the last one
+			st.texel_format = m_vk_texel_format;
+			st.texbase = m_vk_texbase;
+			st.texwidth = m_vk_texwidth;
+			st.voffset = m_vk_voffset;
+		}
+		if (ctrl_word & 0x01000000)
+		{
+			m_vk_texel_format = st.texel_format;
+			m_vk_texbase = st.texbase;
+			m_vk_texwidth = st.texwidth;
+			m_vk_voffset = st.voffset;
+		}
+		st.palbase = m_state.waveram_block(extra.palbase, 0) * 8;
+		st.solidcolor = extra.solidcolor;
+		st.transcolor = extra.transcolor;
+		st.zoffset = extra.zoffset;
+		st.alpha = extra.alpha;
+		st.blend = extra.blend;
+		st.depth_test = extra.depth_test_enable;
+		st.depth_write = extra.depth_write_enable;
+		midzeus_vk::vertex hv[6];
+		uint32_t const n = std::min<uint32_t>(numverts, 6);
+		for (uint32_t i = 0; i < n; i++)
+		{
+			hv[i].x = clipvert[i].x;
+			hv[i].y = clipvert[i].y;
+			for (int p = 0; p < 3; p++)
+				hv[i].p[p] = clipvert[i].p[p];
+		}
+		m_state.m_vk->polygon(st, m_state.waveram_block(m_state.m_zeus_renderbase, 1) * 2, m_state.m_zeus_cliprect, n, hv);
+	}
+
 	// Near-plane clipping can turn a quad into three to six vertices. Submit
 	// exactly that many: a fourth vertex is uninitialized for a clipped triangle.
 	const render_delegate callback(&midzeus_renderer::render_poly, this);
@@ -1259,6 +1410,8 @@ void midzeus_renderer::zeus_draw_solid_quad(const rectangle& rect, const vertex_
 		}
 	}
 	m_state.m_poly->render_polygon<4, 0>(rect, render_delegate(&midzeus_renderer::render_poly_solid_fixedz, this), v);
+	if (m_state.m_vk)
+		m_state.vk_fill(rect, v, m_state.m_zeusbase[0x00], 0x7fff);
 }
 
 

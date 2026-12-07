@@ -11,11 +11,13 @@
 #pragma once
 
 #include "midwayic.h"
+#include "midzeus_vk.h"
 
 #include "machine/timekpr.h"
 #include "video/poly.h"
 
 #include "emupal.h"
+#include "hires3d.h"
 #include "screen.h"
 
 /*************************************
@@ -59,6 +61,12 @@ public:
 
 private:
 	midzeus_state& m_state;
+
+	// -hires3d: the texture of the last textured polygon, for the GPU
+	int m_vk_texel_format = 0;
+	uint32_t m_vk_texbase = 0;
+	uint32_t m_vk_texwidth = 0;
+	uint32_t m_vk_voffset = 0;
 };
 
 typedef midzeus_renderer::vertex_t poly_vertex;
@@ -130,6 +138,7 @@ private:
 	static inline constexpr XTAL MIDZEUS_VIDEO_CLOCK = 66.6667_MHz_XTAL;
 
 	void exit_handler();
+	virtual void device_post_load() override ATTR_COLD;
 	void zeus_pointer_w(uint32_t which, uint32_t data, bool logit);
 	void zeus_register16_w(offs_t offset, uint16_t data, bool logit);
 	void zeus_register32_w(offs_t offset, uint32_t data, bool logit);
@@ -165,6 +174,15 @@ private:
 	rectangle   m_zeus_cliprect;
 
 	std::unique_ptr<uint32_t[]> m_waveram[2];
+
+	// -hires3d: the polygons also drawn on the GPU at m_hires->scale()
+	// times the resolution (Vulkan), the frame shown from there
+	std::unique_ptr<hires3d_output> m_hires;
+	std::unique_ptr<midzeus_vk> m_vk;
+	uint32_t waveram_block(const void *ptr, int which) const { return uint32_t(((const uint8_t *)ptr - (const uint8_t *)m_waveram[which].get()) / 8); }
+	void vk_fill(const rectangle &clip, const poly_vertex *vert, uint16_t color, uint16_t depth);
+	void hires_software_frame(const bitmap_ind16 &bitmap, const rectangle &cliprect);
+
 	int         m_yoffs = 0;
 	int         m_texel_width = 0;
 	int         m_is_mk4b = 0;

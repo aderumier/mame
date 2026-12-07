@@ -1576,3 +1576,26 @@ known).
   buffer colour as a coefficient, boolean ALU ops, final shifts with the
   hardware blend, split depth test/write conditions, dithering, several
   display list blocks.
+
+### Continued, 2026-12-07: Midway Zeus (MK4, Invasion) on Vulkan (`midzeus_vk`)
+
+- `src/mame/williams/midzeus_vk.{h,cpp}`, shaders in
+  `src/mame/williams/midzeus_vk_shaders` (compiled with `-I .` like the
+  others). Built on `zeus2_vk`: wave RAM 1 (frame buffers, 512-pixel rows,
+  colour and depth) is a GPU image at N times the resolution, wave RAM 0
+  (8 MB, textures and palettes) is uploaded in 16 KB pages written since the
+  previous batch, the rows shown are read back or shared with the display.
+- Polygons come from `render_polygon`, not triangles: the CPU builds its
+  left and right edge chains (horizontal edges skipped, slopes and parameter
+  steps as poly.h computes them) and the GPU fills the polygon's box; the
+  fragment shader finds its row's extent and the parameters at the first
+  pixel, steps z, u, v in integers to its pixel, then runs `render_poly`:
+  depth (16-bit, exact in D32), colour key on the nearest texel, bilinear
+  filter, blend modes (dual-source blending).
+- The 0x60 solid quad and the FIFO clear become `render_poly_solid_fixedz`
+  polygons; host writes into wave RAM 1 copy their block from the native
+  frame buffer (after the native polygons are drawn).
+- Check at x1 against the native frame (95 s of attract): opaque pixels
+  exact; blended ones (rain, fog) up to one 5-bit step brighter, since the
+  hardware truncates each blend to 15 bits and the GPU blends at 8 bits.
+  x2 runs at about 300% headless.
