@@ -20,7 +20,7 @@ void main()
 	uint index = uint(gl_VertexIndex);
 	record = pc.base + (index / 3u) * GR_SIZE;
 	uint v = record + GR_VERTS + (index % 3u) * GV_SIZE;
-	vec2 pos = vec2(F(v + GV_X), F(v + GV_Y)) * float(pc.scale);
+	vec2 pos = vec2(F(v + GV_X), F(v + GV_Y)) * vec2(pc.scale);
 	colour = vec4(F(v + GV_R), F(v + GV_G), F(v + GV_B), F(v + GV_A));
 	uvw = vec3(F(v + GV_UW), F(v + GV_VW), F(v + GV_W));
 	// stored as 16 bits of 1/w (the setup scaling by 8^wrange is undone)

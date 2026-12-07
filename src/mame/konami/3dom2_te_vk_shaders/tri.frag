@@ -249,11 +249,11 @@ void main()
 	if ((flags & SF_TEXTURED) != 0u)
 	{
 		vec2 uv = ((flags & SF_PERSPOFF) != 0u) ? uvw.xy : uvw.xy / uvw.z;
-		vec2 dx = dFdx(uv) * float(pc.scale);
-		vec2 dy = dFdy(uv) * float(pc.scale);
+		vec2 dx = dFdx(uv) * float(pc.scale.x);
+		vec2 dy = dFdy(uv) * float(pc.scale.y);
 		if ((abs(abs(dx.x) - 1.0) < 0.02) && (abs(abs(dy.y) - 1.0) < 0.02) && (abs(dx.y) < 0.02) && (abs(dy.x) < 0.02))
 		{
-			vec2 f = gl_FragCoord.xy - (floor(gl_FragCoord.xy / float(pc.scale)) + 0.01) * float(pc.scale);
+			vec2 f = gl_FragCoord.xy - (floor(gl_FragCoord.xy / vec2(pc.scale)) + 0.01) * vec2(pc.scale);
 			c_iter -= f.x * dFdx(colour) + f.y * dFdy(colour);
 			uvw_iter -= f.x * dFdx(uvw) + f.y * dFdy(uvw);
 		}

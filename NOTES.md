@@ -1562,8 +1562,11 @@ known).
   seams and fringes (Polystars' HUD), and the epsilon keeps point-sampled
   texels from rounding down. Evil Night's text screens match the native
   frame pixel for pixel.
+- Frame buffers the display doubles horizontally (320 wide on a 640 wide
+  screen: Polystars, Total Vice, Evil Night) are drawn that much wider, a
+  pixel per screen pixel (x2 gave only 640 across before).
 - The VDU shows the GPU copy of the frame buffer its display list shows
-  (one DMA block; placed and pixel doubled by a blit into a display image,
+  (one DMA block; placed by a blit into a display image,
   then read back or shared with bgfx); otherwise the native frame,
   magnified. Same-frame comparisons with the native picture (polystar,
   totlvice, heatof11) match. Not done: blend modes reading the frame

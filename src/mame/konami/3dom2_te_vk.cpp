@@ -64,8 +64,8 @@ struct command
 struct push_constants
 {
 	float inv_width, inv_height;
+	s32 scale_x, scale_y;           // ivec2: after the vec2, before base (alignment)
 	u32 base;
-	s32 scale;
 };
 
 } // anonymous namespace
@@ -104,6 +104,7 @@ struct m2_te_vk::impl : vk3d_context
 		u32 color, depth;
 		VkFramebuffer framebuffer = VK_NULL_HANDLE;
 		int width = 0, height = 0;
+		int scale_x = 1;            // image pixels per frame buffer pixel, across
 	};
 
 	int scale = 1;
@@ -121,6 +122,10 @@ struct m2_te_vk::impl : vk3d_context
 	std::map<u32, surface> colors;      // by frame buffer address
 	std::map<u32, surface> depths;      // by depth buffer address
 	std::vector<target> targets;
+
+	// the display's pixel doubling of each frame buffer it showed: their
+	// copies are drawn that much wider, a pixel per screen pixel
+	std::map<u32, int> hmul;
 
 	image display;                      // the screen, at the high resolution
 	int display_width = 0, display_height = 0;
@@ -467,11 +472,15 @@ int m2_te_vk::impl::ensure_target(u32 color, u32 depth, int w, int h)
 		return -1;
 	int const fw = std::min(c->width, d->width);
 	int const fh = std::min(c->height, d->height);
+	int const sx = scale * (hmul.count(color) ? hmul[color] : 1);
 	for (size_t i = 0; i < targets.size(); i++)
 	{
 		target &t = targets[i];
 		if ((t.color == color) && (t.depth == depth) && t.framebuffer && (t.width == fw) && (t.height == fh))
+		{
+			t.scale_x = sx;
 			return int(i);
+		}
 	}
 
 	// a new pair (or the images changed)
@@ -507,6 +516,7 @@ int m2_te_vk::impl::ensure_target(u32 color, u32 depth, int w, int h)
 	}
 	t.width = fw;
 	t.height = fh;
+	t.scale_x = sx;
 	return index;
 }
 
@@ -767,7 +777,7 @@ bool m2_te_vk::impl::flush()
 			bound = p;
 			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
 		}
-		push_constants const push = { 1.0f / t.width, 1.0f / t.height, c.first, scale };
+		push_constants const push = { 1.0f / t.width, 1.0f / t.height, t.scale_x, scale, c.first };
 		vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
 		vkCmdDraw(cmd, c.count * 3, 1, 0, 0);
 	}
@@ -883,7 +893,8 @@ void m2_te_vk::submit(batch &b)
 		batch::draw const &d = b.draws[i];
 		if (d.type != batch::TRIANGLES)
 			continue;
-		draw_targets[i] = s.ensure_target(d.dst, d.zbase, int(d.width) * s.scale, int(d.height) * s.scale);
+		int const sx = s.scale * (s.hmul.count(d.dst) ? s.hmul[d.dst] : 1);
+		draw_targets[i] = s.ensure_target(d.dst, d.zbase, int(d.width) * sx, int(d.height) * s.scale);
 		if (draw_targets[i] < 0)
 		{
 			b.clear();
@@ -953,9 +964,13 @@ int m2_te_vk::update(rectangle const &cliprect, rectangle const &visible, displa
 	frame = nullptr;
 	if (s.failed)
 		return -1;
+	// copies of what is shown doubled are drawn as wide as the screen shows them
+	if ((shown.hmul > 0) && (!s.hmul.count(shown.addr) || (s.hmul[shown.addr] != shown.hmul)))
+		s.hmul[shown.addr] = shown.hmul;
 	auto const found = s.colors.find(shown.addr);
 	if ((found == s.colors.end()) || visible.empty() || (visible.left() < 0) || (visible.top() < 0))
 		return 0;
+	int const sx = s.scale * s.hmul[shown.addr];
 
 	// the whole frame once its bottom is reached
 	if (cliprect.bottom() < visible.bottom())
@@ -973,14 +988,14 @@ int m2_te_vk::update(rectangle const &cliprect, rectangle const &visible, displa
 	VkImageBlit &blit = present.blit;
 	blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-	int const sw = std::min(shown.width * s.scale, found->second.width);
+	int const sw = std::min(shown.width * sx, found->second.width);
 	int const sh = std::min(shown.lines * s.scale, found->second.height);
 	blit.srcOffsets[0] = { 0, 0, 0 };
 	blit.srcOffsets[1] = { sw, sh, 1 };
 	s32 const dx = (shown.x - visible.left()) * s.scale;
 	s32 const dy = (shown.y - visible.top()) * s.scale;
 	blit.dstOffsets[0] = { std::clamp(dx, 0, w), std::clamp(dy, 0, h), 0 };
-	blit.dstOffsets[1] = { std::clamp(dx + sw * shown.hmul, 0, w), std::clamp(dy + sh * shown.vmul, 0, h), 1 };
+	blit.dstOffsets[1] = { std::clamp(dx + shown.width * shown.hmul * s.scale, 0, w), std::clamp(dy + sh * shown.vmul, 0, h), 1 };
 	s.commands.push_back(present);
 
 	// read back, or into a texture of the display
