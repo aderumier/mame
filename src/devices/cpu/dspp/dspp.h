@@ -245,6 +245,10 @@ protected:
 	void set_rbase(uint32_t base, uint32_t addr);
 	void set_rmap(uint32_t rmap, uint32_t rbase);
 
+	// for the Bulldog's idle loop detection
+	uint16_t code_word(offs_t pc) { return m_code_cache.read_word(pc & 0x3ff); }
+	uint32_t output_fifo_count() const { return m_output_fifo_count; }
+
 	bool m_isdrc;
 
 	// Address spaces
@@ -449,6 +453,15 @@ protected:
 	virtual void execute_run() override;
 
 	void data_bulldog_map(address_map &map) ATTR_COLD;
+
+private:
+	// the audio folio waits for room in the output FIFO in a two-instruction
+	// loop (TRA [0x3DF] - #level / BGE): only the DACs empty the FIFO, from
+	// outside, so the rest of the timeslice is skipped while it is that full
+	bool idle_loop_at(uint32_t pc, int32_t &level);
+	int32_t m_idle_pc = -1;
+	int32_t m_idle_level = 0;
+	int32_t m_idle_rescan = 0;
 };
 
 /***************************************************************************
