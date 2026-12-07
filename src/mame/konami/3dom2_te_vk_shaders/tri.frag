@@ -240,10 +240,12 @@ void main()
 	if ((((usergen & 0x100u) != 0u) && inside) || (((usergen & 0x80u) != 0u) && !inside))
 		discard;
 
-	// a 2D image (one texel per frame buffer pixel, upright: text, panels)
-	// is sampled where the hardware samples it, at the frame buffer pixel's
-	// corner (texel fractions of 0: filtering between its texels would show
-	// their edges), a hundredth of a pixel in so that rounding keeps the texel
+	// a 2D image (upright, without perspective: text, panels, logos): the
+	// hardware shows texel u(x) across the whole pixel from its corner x, and
+	// games lay their images out for that.  One texel per frame buffer pixel
+	// (text): sampled at the corner, as natively, a hundredth of a pixel in
+	// so that rounding keeps the texel.  Scaled (logos): filtered smoothly,
+	// half a frame buffer pixel back, which joins the quads they are made of
 	vec4 c_iter = colour;
 	vec3 uvw_iter = uvw;
 	if ((flags & SF_TEXTURED) != 0u)
@@ -251,9 +253,14 @@ void main()
 		vec2 uv = ((flags & SF_PERSPOFF) != 0u) ? uvw.xy : uvw.xy / uvw.z;
 		vec2 dx = dFdx(uv) * float(pc.scale.x);
 		vec2 dy = dFdy(uv) * float(pc.scale.y);
-		if ((abs(abs(dx.x) - 1.0) < 0.02) && (abs(abs(dy.y) - 1.0) < 0.02) && (abs(dx.y) < 0.02) && (abs(dy.x) < 0.02))
+		bool flat_w = ((flags & SF_PERSPOFF) != 0u) || (abs(dFdx(uvw.z)) + abs(dFdy(uvw.z)) < 1e-6 * abs(uvw.z));
+		if (flat_w && (abs(dx.y) < 0.02) && (abs(dy.x) < 0.02) && (abs(dx.x) > 0.01) && (abs(dy.y) > 0.01))
 		{
-			vec2 f = gl_FragCoord.xy - (floor(gl_FragCoord.xy / vec2(pc.scale)) + 0.01) * vec2(pc.scale);
+			vec2 f;
+			if ((abs(abs(dx.x) - 1.0) < 0.02) && (abs(abs(dy.y) - 1.0) < 0.02))
+				f = gl_FragCoord.xy - (floor(gl_FragCoord.xy / vec2(pc.scale)) + 0.01) * vec2(pc.scale);
+			else
+				f = 0.5 * vec2(pc.scale);
 			c_iter -= f.x * dFdx(colour) + f.y * dFdy(colour);
 			uvw_iter -= f.x * dFdx(uvw) + f.y * dFdy(uvw);
 		}

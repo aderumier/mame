@@ -1556,12 +1556,15 @@ known).
   the software engine wrote. Uniform CPU fills of the buffers (sampled
   checksum after each list) become clears too.
 - 3D is sampled at the image pixel's centre (a half-pixel offset dropped
-  the first column of Evil Night's 1-bit font). 2D images (one texel per
-  frame buffer pixel, upright) are sampled at the frame buffer pixel's
-  corner plus a hundredth of a pixel: bilinear between their texels showed
-  seams and fringes (Polystars' HUD), and the epsilon keeps point-sampled
-  texels from rounding down. Evil Night's text screens match the native
-  frame pixel for pixel.
+  the first column of Evil Night's 1-bit font). The hardware shows texel
+  u(x) across the whole pixel from its corner x, and games lay out 2D
+  images (upright, without perspective) for that: one texel per frame
+  buffer pixel (text) is sampled at the corner plus a hundredth of a pixel
+  (bilinear showed seams and fringes in Polystars' HUD; the epsilon keeps
+  point-sampled texels from rounding down; Evil Night's text matches the
+  native frame pixel for pixel); scaled ones (Total Vice's Konami logo, x2.5)
+  are filtered smoothly half a frame buffer pixel back, which joins the
+  quads they are made of (the (R) showed a seam between its halves).
 - Frame buffers the display doubles horizontally (320 wide on a 640 wide
   screen: Polystars, Total Vice, Evil Night) are drawn that much wider, a
   pixel per screen pixel (x2 gave only 640 across before).
