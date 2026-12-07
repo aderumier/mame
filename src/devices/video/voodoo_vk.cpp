@@ -1327,7 +1327,7 @@ void voodoo_vk::impl::texture_block(u32 *block, int tmu, rasterizer_texture cons
 	block[VKT_DETAILMAX] = u32(tex.detailmax());
 	block[VKT_DETAILBIAS] = u32(tex.detailbias());
 	block[VKT_DETAILSCALE] = tex.detailscale();
-	block[VKT_RAMMASK] = tex.ram_mask();
+	block[VKT_RAMMASK] = tex.ram_mask() | (tex.tiled() ? 0x80000000 : 0);
 	for (int lod = 0; lod < 9; lod++)
 		block[VKT_LODOFFSET + lod] = tex.lodoffset(lod);
 	for (int i = 0; i < 9; i++)

@@ -190,7 +190,7 @@ int compute_depthval(uint fbzmode, uint fbzcp, int wfloat, int iterz)
 
 ivec4 lookup_texel(uint blk, uint format, uint texbase, int s, int t, bool tmu1)
 {
-	uint mask = R(blk + VKT_RAMMASK);
+	uint mask = R(blk + VKT_RAMMASK) & 0x7fffffffu;
 	uint lookup = R(blk + VKT_LOOKUP);
 	if (format < 8u)
 	{
@@ -203,6 +203,27 @@ ivec4 lookup_texel(uint blk, uint format, uint texbase, int s, int t, bool tmu1)
 	if (format >= 10u && format <= 12u)
 		return argb(lut[lookup + value]);
 	return argb((lut[lookup + (value & 0xffu)] & 0xffffffu) | ((value & 0xff00u) << 16));
+}
+
+// texel offset in a tiled texture (rasterizer_texture::tiled_offset)
+int tiled_offset(int s, int t, int smax, int tmax)
+{
+	int wbits = findMSB(smax) + 1;
+	int hbits = findMSB(tmax) + 1;
+	int twbits = min(wbits, 5);
+	int thbits = min(hbits, 5);
+	int offset = ((t & ((1 << thbits) - 1)) << twbits) | (s & ((1 << twbits) - 1));
+	int ts = s >> twbits;
+	int tt = t >> thbits;
+	int sbits = wbits - twbits;
+	int tbits = hbits - thbits;
+	int shift = twbits + thbits;
+	while (sbits != 0 || tbits != 0)
+	{
+		if (sbits != 0) { offset |= (ts & 1) << shift; shift++; ts >>= 1; sbits--; }
+		if (tbits != 0) { offset |= (tt & 1) << shift; shift++; tt >>= 1; tbits--; }
+	}
+	return offset;
 }
 
 int compute_lodbase(uint blk)
@@ -262,6 +283,7 @@ ivec4 fetch_texel(uint blk, uint texmode, int x, int ditherrow, int dx, int dy, 
 	uint format = (texmode >> 8) & 15u;
 	bool clamps = B(texmode, 6);
 	bool clampt = B(texmode, 7);
+	bool tiled = (R(blk + VKT_RAMMASK) & 0x80000000u) != 0u;
 
 	if ((lod == lodmin && !B(texmode, 2)) || (lod != lodmin && !B(texmode, 1)))
 	{
@@ -274,6 +296,8 @@ ivec4 fetch_texel(uint blk, uint texmode, int x, int ditherrow, int dx, int dy, 
 			t = clamp(t, 0, tmax);
 		s &= smax;
 		t &= tmax;
+		if (tiled)
+			return lookup_texel(blk, format, texbase, tiled_offset(s, t, smax, tmax), 0, tmu1);
 		t *= smax + 1;
 		return lookup_texel(blk, format, texbase, s, t, tmu1);
 	}
@@ -308,12 +332,23 @@ ivec4 fetch_texel(uint blk, uint texmode, int x, int ditherrow, int dx, int dy, 
 	}
 	t &= tmax;
 	t1 &= tmax;
-	t *= smax + 1;
-	t1 *= smax + 1;
-	ivec4 c00 = lookup_texel(blk, format, texbase, s, t, tmu1);
-	ivec4 c01 = lookup_texel(blk, format, texbase, s1, t, tmu1);
-	ivec4 c10 = lookup_texel(blk, format, texbase, s, t1, tmu1);
-	ivec4 c11 = lookup_texel(blk, format, texbase, s1, t1, tmu1);
+	ivec4 c00, c01, c10, c11;
+	if (tiled)
+	{
+		c00 = lookup_texel(blk, format, texbase, tiled_offset(s, t, smax, tmax), 0, tmu1);
+		c01 = lookup_texel(blk, format, texbase, tiled_offset(s1, t, smax, tmax), 0, tmu1);
+		c10 = lookup_texel(blk, format, texbase, tiled_offset(s, t1, smax, tmax), 0, tmu1);
+		c11 = lookup_texel(blk, format, texbase, tiled_offset(s1, t1, smax, tmax), 0, tmu1);
+	}
+	else
+	{
+		t *= smax + 1;
+		t1 *= smax + 1;
+		c00 = lookup_texel(blk, format, texbase, s, t, tmu1);
+		c01 = lookup_texel(blk, format, texbase, s1, t, tmu1);
+		c10 = lookup_texel(blk, format, texbase, s, t1, tmu1);
+		c11 = lookup_texel(blk, format, texbase, s1, t1, tmu1);
+	}
 	ivec4 top = (c00 * (256 - sfrac) + c01 * sfrac) >> 8;
 	ivec4 bottom = (c10 * (256 - sfrac) + c11 * sfrac) >> 8;
 	return (top * (256 - tfrac) + bottom * tfrac) >> 8;

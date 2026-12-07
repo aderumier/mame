@@ -55,7 +55,7 @@
 #define VKT_DETAILMAX    8
 #define VKT_DETAILBIAS   9
 #define VKT_DETAILSCALE  10
-#define VKT_RAMMASK      11
+#define VKT_RAMMASK      11     // bit 31: tiled texels
 #define VKT_LODOFFSET    12     // 9 words
 #define VKT_ST           21     // S, T, W start, X gradients, Y gradients (64-bit)
 #define VKT_SIZE         39
