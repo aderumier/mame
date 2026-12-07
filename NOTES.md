@@ -1555,10 +1555,13 @@ known).
   as a colour buffer: such triangles become depth clears with the value
   the software engine wrote. Uniform CPU fills of the buffers (sampled
   checksum after each list) become clears too.
-- The hardware samples at the pixel's top left corner: attributes are
-  interpolated half an image pixel up and left, and 2D images (one texel
-  per frame buffer pixel, upright) are sampled at the native pixel's corner
-  (bilinear between their texels showed seams and fringes).
+- 3D is sampled at the image pixel's centre (a half-pixel offset dropped
+  the first column of Evil Night's 1-bit font). 2D images (one texel per
+  frame buffer pixel, upright) are sampled at the frame buffer pixel's
+  corner plus a hundredth of a pixel: bilinear between their texels showed
+  seams and fringes (Polystars' HUD), and the epsilon keeps point-sampled
+  texels from rounding down. Evil Night's text screens match the native
+  frame pixel for pixel.
 - The VDU shows the GPU copy of the frame buffer its display list shows
   (one DMA block; placed and pixel doubled by a blit into a display image,
   then read back or shared with bgfx); otherwise the native frame,
