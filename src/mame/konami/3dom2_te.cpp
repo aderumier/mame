@@ -53,6 +53,9 @@ static uint32_t g_statistics[16];
 
 static bool g_debug = false; // TODO
 
+// true on the worker thread running a list (see start_list)
+static thread_local bool s_list_worker = false;
+
 //**************************************************************************
 //  MACROS / CONSTANTS
 //**************************************************************************
@@ -736,6 +739,8 @@ void m2_te_device::device_start()
 
 	// Allocate timers
 	m_done_timer = timer_alloc(FUNC(m2_te_device::command_done), this);
+	m_sync_timer = timer_alloc(FUNC(m2_te_device::list_sync), this);
+	m_work_queue = osd_work_queue_alloc(WORK_QUEUE_FLAG_HIGH_FREQ);
 }
 
 
@@ -745,9 +750,95 @@ void m2_te_device::device_start()
 
 void m2_te_device::device_reset()
 {
+	if (!s_list_worker)
+		sync_list();
 	m_state = TE_STOPPED;
 
 	// TODO
+}
+
+
+void m2_te_device::device_stop()
+{
+	sync_list();
+	if (m_work_queue)
+		osd_work_queue_free(m_work_queue);
+	m_work_queue = nullptr;
+}
+
+
+void m2_te_device::device_pre_save()
+{
+	sync_list();
+}
+
+
+/***************************************************************************
+    LISTS ON A WORKER THREAD
+***************************************************************************/
+
+void *m2_te_device::list_worker(void *param, int threadid)
+{
+	m2_te_device &te = *reinterpret_cast<m2_te_device *>(param);
+	s_list_worker = true;
+	te.execute();
+	s_list_worker = false;
+	return nullptr;
+}
+
+
+void m2_te_device::start_list()
+{
+	// a list started by a register write of a list runs where it is
+	if (s_list_worker || !m_work_queue)
+	{
+		execute();
+		return;
+	}
+	sync_list();
+	m_list_start = machine().time();
+	m_work_item = osd_work_item_queue(m_work_queue, list_worker, this, 0);
+	if (!m_work_item)
+	{
+		execute();
+		return;
+	}
+
+	// the CPUs hear of its end when the hardware would have drawn it (as
+	// long as the last list), or when they touch the TE before
+	m_sync_timer->adjust(clocks_to_attotime(std::max<uint32_t>(m_last_cycles, 100)));
+}
+
+
+void m2_te_device::sync_list()
+{
+	if (!m_work_item)
+		return;
+	osd_work_item_wait(m_work_item, osd_ticks_per_second() * 100);
+	osd_work_item_release(m_work_item);
+	m_work_item = nullptr;
+	m_sync_timer->adjust(attotime::never);
+
+	if (m_pending_int)
+	{
+		m_gc.int_status |= m_pending_int;
+		m_pending_int = 0;
+		update_interrupts();
+	}
+	if (m_pending_done)
+	{
+		m_pending_done = false;
+		m_last_cycles = m_pending_cycles;
+		attotime const elapsed = machine().time() - m_list_start;
+		attotime const duration = clocks_to_attotime(m_pending_cycles);
+		m_done_timer->adjust((duration > elapsed) ? (duration - elapsed) : attotime::zero);
+	}
+}
+
+
+TIMER_CALLBACK_MEMBER(m2_te_device::list_sync)
+{
+	sync_list();
 }
 
 
@@ -757,6 +848,7 @@ void m2_te_device::device_reset()
 
 uint32_t m2_te_device::read(offs_t offset)
 {
+	sync_list();
 	uint32_t unit = (offset >> 11) & 7;
 	uint32_t reg = offset & 0x1ff;
 
@@ -813,6 +905,8 @@ uint32_t m2_te_device::read(offs_t offset)
 
 void m2_te_device::write(offs_t offset, uint32_t data)
 {
+	if (!s_list_worker)
+		sync_list();
 	uint32_t unit = (offset >> 11) & 7;
 	uint32_t reg = offset & 0x1ff;
 	te_reg_wmode wmode = static_cast<te_reg_wmode>((offset >> 9) & 3);
@@ -919,6 +1013,11 @@ void m2_te_device::write(offs_t offset, uint32_t data)
 
 void m2_te_device::set_interrupt(uint32_t mask)
 {
+	if (s_list_worker)
+	{
+		m_pending_int |= mask;
+		return;
+	}
 	m_gc.int_status |= mask;
 	update_interrupts();
 }
@@ -985,12 +1084,12 @@ void m2_te_device::teicntl_w(uint32_t data, te_reg_wmode wmode)
 	{
 		m_gc.irp = m_gc.teicntl_data;
 		m_state = TE_RUNNING;
-		execute();
+		start_list();
 	}
 	else if (newreg & TEICNTL_RSTRT)
 	{
 		m_state = TE_RUNNING;
-		execute();
+		start_list();
 	}
 }
 
@@ -3440,7 +3539,13 @@ void m2_te_device::execute()
 	logerror("Z writes: %u\n", g_statistics[STAT_ZBUFFER_STORES]);
 	logerror("Total: %u cycles (%fusec)\n", total_cycles, clocks_to_attotime(total_cycles).as_double()*1.0e6);
 #endif
-	m_done_timer->adjust(clocks_to_attotime(total_cycles));
+	if (s_list_worker)
+	{
+		m_pending_cycles = total_cycles;
+		m_pending_done = true;
+	}
+	else
+		m_done_timer->adjust(clocks_to_attotime(total_cycles));
 #else
 	// Interrupt after stopping?
 	if (m_gc.te_master_mode & TEICNTL_INT)
@@ -3877,6 +3982,7 @@ void m2_te_device::load_texture()
 
 TIMER_CALLBACK_MEMBER(m2_te_device::command_done)
 {
+	sync_list();
 	if (m_gc.te_master_mode & TEICNTL_INT)
 		set_interrupt(INTSTAT_IMMEDIATE_INSTR);
 }

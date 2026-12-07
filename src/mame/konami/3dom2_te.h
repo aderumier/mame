@@ -48,8 +48,11 @@ public:
 protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_stop() override ATTR_COLD;
+	virtual void device_pre_save() override;
 
 	TIMER_CALLBACK_MEMBER(command_done);
+	TIMER_CALLBACK_MEMBER(list_sync);
 
 private:
 
@@ -117,6 +120,12 @@ private:
 	void master_mode_w(uint32_t data, te_reg_wmode wmode);
 
 	void execute();
+
+	// a list runs on a worker thread while the CPUs go on, as the hardware
+	// does; what it signals is passed on at the next synchronisation point
+	void start_list();
+	void sync_list();
+	static void *list_worker(void *param, int threadid);
 	void illegal_inst();
 	uint32_t irp_fetch();
 	float irp_fetch_float();
@@ -190,6 +199,14 @@ private:
 	void load_texture();
 
 	emu_timer           *m_done_timer;
+	emu_timer           *m_sync_timer;
+	osd_work_queue      *m_work_queue = nullptr;
+	osd_work_item       *m_work_item = nullptr;
+	uint32_t            m_pending_int = 0;      // interrupts the worker raised
+	bool                m_pending_done = false; // the worker finished a list
+	uint32_t            m_pending_cycles = 0;   // its duration in TE clocks
+	uint32_t            m_last_cycles = 0;      // that of the last list
+	attotime            m_list_start;
 	m2_bda_device       *m_bda;
 
 	devcb_write_line    m_general_int_handler;
