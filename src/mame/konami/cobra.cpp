@@ -533,6 +533,8 @@ public:
 		m_sub_ram(*this, "sub_ram"),
 		m_gfx_ram0(*this, "gfx_main_ram_0"),
 		m_gfx_ram1(*this, "gfx_main_ram_1"),
+		m_analog(*this, "ANALOG%u", 0U),
+		m_lan_in(*this, "LAN"),
 		m_mailbox_timeout(nullptr),
 		m_mailbox_posted(false)
 	{
@@ -554,6 +556,8 @@ public:
 	required_shared_ptr<uint32_t> m_sub_ram;
 	required_shared_ptr<uint64_t> m_gfx_ram0;
 	required_shared_ptr<uint64_t> m_gfx_ram1;
+	optional_ioport_array<4> m_analog;
+	optional_ioport m_lan_in;
 
 	uint64_t main_comram_r(offs_t offset, uint64_t mem_mask = ~0);
 	void main_comram_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
@@ -573,7 +577,7 @@ public:
 	uint32_t sub_mainbd_r(offs_t offset, uint32_t mem_mask = ~0);
 	void sub_mainbd_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	uint32_t sub_psac2_r();
-	void sub_psac2_w(uint32_t data);
+	void sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	void sub_psac_palette_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	void sub_sound_dma_w(offs_t offset, uint32_t data);
 
@@ -636,9 +640,18 @@ public:
 	int m_gfx_debug_state = 0;
 	int m_gfx_debug_state_wc = 0;
 
-	uint32_t m_sub_psac_reg = 0;
-	int m_sub_psac_count = 0;
 	uint32_t m_sub_interrupt = 0;
+
+	// ADC1038 on the sub board (Racing Jam DX: steering, pedals), wired to
+	// the configuration register: DI and CLK written, DO and SARS read
+	int m_adc_clk = 0;
+	int m_adc_di = 0;
+	int m_adc_cycle = 0;
+	int m_adc_adr = 0;
+	uint32_t m_adc_data = 0;
+	bool m_adc_sars = false;
+	uint8_t m_wheel_motor = 0;
+	uint8_t adc_status();
 
 	uint8_t m_gfx_unk_flag = 0;
 	uint32_t m_gfx_re_command_word1 = 0;
@@ -1718,7 +1731,14 @@ uint32_t cobra_state::sub_config_r(offs_t offset, uint32_t mem_mask)
 	}
 	if (ACCESSING_BITS_0_7)
 	{
-		r |= m_sub_interrupt;
+		// bit 7: IDE, bit 5: vblank (acknowledged by the read), bit 1: ADC
+		// busy (SARS), bit 0: ADC data out
+		r |= (m_sub_interrupt & ~0x03) | adc_status();
+		if (!machine().side_effects_disabled() && !(m_sub_interrupt & 0x20))
+		{
+			m_sub_interrupt |= 0x20;
+			m_subcpu->set_input_line(PPC_IRQ_LINE_4, CLEAR_LINE);
+		}
 	}
 
 	return r;
@@ -1726,6 +1746,49 @@ uint32_t cobra_state::sub_config_r(offs_t offset, uint32_t mem_mask)
 
 void cobra_state::sub_config_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
+	if (ACCESSING_BITS_8_15)
+	{
+		// ADC1038: bit 7 DI, bit 2 CLK; the channel address (MSB first) on the
+		// first three rising edges, the result shifted out on the falling ones
+		int const clk = BIT(data, 8 + 2);
+		m_adc_di = BIT(data, 8 + 7);
+		if (clk && !m_adc_clk)
+		{
+			if (m_adc_cycle < 3)
+				m_adc_adr = (m_adc_adr << 1) | m_adc_di;
+			m_adc_cycle++;
+		}
+		else if (!clk && m_adc_clk)
+			m_adc_data <<= 1;
+		m_adc_clk = clk;
+	}
+}
+
+uint8_t cobra_state::adc_status()
+{
+	uint8_t const r = ((m_adc_data >> 9) & 1) | (m_adc_sars ? 0x02 : 0x00);
+	if (machine().side_effects_disabled())
+		return r;
+
+	// a frame of 9 clocks is complete: the channel it addressed is
+	// converted, busy for one read, and shifted out in the next frame
+	m_adc_sars = false;
+	if ((m_adc_cycle >= 9) && !m_adc_clk)
+	{
+		int const channel = m_adc_adr & 7;
+		m_adc_data = (channel < 4 && m_analog[channel].found()) ? (m_analog[channel]->read() & 0x3ff) : 0;
+		if (channel == 0 && m_analog[0].found() && (std::abs(int(m_adc_data) - 0x200) < 0x20))
+		{
+			// nobody holds the wheel: the motor turns it (the game checks at
+			// startup that it moves left then right)
+			int const torque = (m_wheel_motor & 0x0f) * 0x22;
+			m_adc_data = std::clamp<int>(m_adc_data + ((m_wheel_motor & 0x10) ? torque : -torque), 0, 0x3ff);
+		}
+		m_adc_cycle = 0;
+		m_adc_adr = 0;
+		m_adc_sars = true;
+	}
+	return r;
 }
 
 uint32_t cobra_state::sub_comram_r(offs_t offset)
@@ -1751,17 +1814,20 @@ void cobra_state::sub_psac_palette_w(offs_t offset, uint32_t data, uint32_t mem_
 
 uint32_t cobra_state::sub_psac2_r()
 {
-	m_sub_psac_count++;
-	if (m_sub_psac_count >= 0x8000)
-	{
-		m_sub_psac_reg ^= 0xffffffff;
-		m_sub_psac_count = 0;
-	}
-	return m_sub_psac_reg;
+	// the LAN board's switches; bits 4-6 follow its video timing (the boot
+	// ROM measures the time between their edges)
+	uint32_t r = m_lan_in.read_safe(0xffffffff) & ~0x70;
+	if (m_screen->vblank())
+		r |= 0x70;
+	return r;
 }
 
-void cobra_state::sub_psac2_w(uint32_t data)
+void cobra_state::sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
+	// Racing Jam DX: the steering wheel motor, bits 0-3 the torque, bit 4
+	// the direction (to the right)
+	if ((offset == 0) && ACCESSING_BITS_24_31)
+		m_wheel_motor = data >> 24;
 }
 
 void cobra_state::sub_sound_dma_w(offs_t offset, uint32_t data)
@@ -2908,6 +2974,21 @@ void cobra_state::cobra_gfx_map(address_map &map)
 INPUT_PORTS_START( cobra )
 INPUT_PORTS_END
 
+INPUT_PORTS_START( racjamdx )
+	PORT_START("LAN")
+	PORT_BIT( 0xffff7fff, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	PORT_SERVICE_NO_TOGGLE( 0x00008000, IP_ACTIVE_LOW )
+
+	PORT_START("ANALOG0")
+	PORT_BIT( 0x3ff, 0x200, IPT_PADDLE ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Steering Wheel")
+
+	PORT_START("ANALOG1")
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Gas Pedal")
+
+	PORT_START("ANALOG2")
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL2 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Brake Pedal")
+INPUT_PORTS_END
+
 void cobra_state::ide_interrupt(int state)
 {
 	if (state == CLEAR_LINE)
@@ -2923,6 +3004,9 @@ void cobra_state::ide_interrupt(int state)
 
 INTERRUPT_GEN_MEMBER(cobra_state::cobra_vblank)
 {
+	// the sub board gets vblank on its IRQ4 (status bit 5, active low)
+	m_sub_interrupt &= ~0x20;
+	m_subcpu->set_input_line(PPC_IRQ_LINE_4, ASSERT_LINE);
 	if (m_vblank_enable & 0x80)
 	{
 		device.execute().set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
@@ -3321,4 +3405,4 @@ ROM_END
 /*************************************************************************/
 
 GAME( 1997, bujutsu,  0, bujutsu, cobra, cobra_state, init_bujutsu,  ROT0, "Konami", "Fighting Wu-Shu 2nd! (ver JAA)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING )
-GAME( 1997, racjamdx, 0, cobra,   cobra, cobra_state, init_racjamdx, ROT0, "Konami", "Racing Jam DX", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING | MACHINE_NODEVICE_LAN )
+GAME( 1997, racjamdx, 0, cobra,   racjamdx, cobra_state, init_racjamdx, ROT0, "Konami", "Racing Jam DX", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING | MACHINE_NODEVICE_LAN )
