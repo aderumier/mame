@@ -876,12 +876,50 @@ void dspp_bulldog_device::execute_run()
 
 	const bool check_debugger = debugger_enabled();
 
+	// find the output FIFO wait loop (the program is loaded by the host)
+	if (!check_debugger && ((m_idle_pc < 0) || !idle_loop_at(m_idle_pc, m_idle_level)) && (--m_idle_rescan <= 0))
+	{
+		m_idle_rescan = 256;
+		m_idle_pc = -1;
+		for (uint32_t pc = 0; pc < 0x400; pc++)
+			if (idle_loop_at(pc, m_idle_level))
+			{
+				m_idle_pc = pc;
+				break;
+			}
+	}
+
 	do
 	{
 		update_ticks();
 		update_fifo_dma();
+		if ((m_core->m_pc == uint32_t(m_idle_pc)) && !check_debugger && (m_core->m_dspx_control & DSPX_CONTROL_GWILLING) &&
+				(int32_t(output_fifo_count()) >= m_idle_level))
+		{
+			// the loop goes round until the end of the timeslice: only the
+			// clock and the FIFO DMA go on
+			while ((m_core->m_icount > 0) && (int32_t(output_fifo_count()) >= m_idle_level))
+			{
+				update_ticks();
+				update_fifo_dma();
+			}
+			continue;
+		}
 		execute_one(check_debugger);
 	} while (m_core->m_icount > 0);
+}
+
+
+bool dspp_bulldog_device::idle_loop_at(uint32_t pc, int32_t &level)
+{
+	// TRA [0x3DF] - #imm (right-justified immediate), then BGE back to it
+	if ((code_word(pc) != 0x4640) || (code_word(pc + 1) != 0x83df))
+		return false;
+	uint16_t const imm = code_word(pc + 2);
+	if (((imm & 0xe000) != 0xc000) || (code_word(pc + 3) != (0xe800 | (pc & 0x3ff))))
+		return false;
+	level = util::sext(imm, 13);
+	return true;
 }
 
 
