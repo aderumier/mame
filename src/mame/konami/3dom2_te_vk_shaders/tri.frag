@@ -240,24 +240,22 @@ void main()
 	if ((((usergen & 0x100u) != 0u) && inside) || (((usergen & 0x80u) != 0u) && !inside))
 		discard;
 
-	// the hardware samples a pixel at its top left corner, not its centre:
-	// half an image pixel up and left (at the native scale, the corner)
-	vec4 c_iter = interpolateAtOffset(colour, vec2(-0.5));
-	vec3 uvw_iter = interpolateAtOffset(uvw, vec2(-0.5));
-
 	// a 2D image (one texel per frame buffer pixel, upright: text, panels)
 	// is sampled where the hardware samples it, at the frame buffer pixel's
-	// corner, as filtering between its texels would show their edges
+	// corner (texel fractions of 0: filtering between its texels would show
+	// their edges), a hundredth of a pixel in so that rounding keeps the texel
+	vec4 c_iter = colour;
+	vec3 uvw_iter = uvw;
 	if ((flags & SF_TEXTURED) != 0u)
 	{
-		vec2 uv = ((flags & SF_PERSPOFF) != 0u) ? uvw_iter.xy : uvw_iter.xy / uvw_iter.z;
+		vec2 uv = ((flags & SF_PERSPOFF) != 0u) ? uvw.xy : uvw.xy / uvw.z;
 		vec2 dx = dFdx(uv) * float(pc.scale);
 		vec2 dy = dFdy(uv) * float(pc.scale);
 		if ((abs(abs(dx.x) - 1.0) < 0.02) && (abs(abs(dy.y) - 1.0) < 0.02) && (abs(dx.y) < 0.02) && (abs(dy.x) < 0.02))
 		{
-			vec2 f = fract((gl_FragCoord.xy - 0.5) / float(pc.scale)) * float(pc.scale);
-			c_iter -= f.x * dFdx(c_iter) + f.y * dFdy(c_iter);
-			uvw_iter -= f.x * dFdx(uvw_iter) + f.y * dFdy(uvw_iter);
+			vec2 f = gl_FragCoord.xy - (floor(gl_FragCoord.xy / float(pc.scale)) + 0.01) * float(pc.scale);
+			c_iter -= f.x * dFdx(colour) + f.y * dFdy(colour);
+			uvw_iter -= f.x * dFdx(uvw) + f.y * dFdy(uvw);
 		}
 	}
 
