@@ -67,6 +67,18 @@ jobs:
         T=$HOST/bin/x86_64-buildroot-linux-gnu
         # gmp, mpfr, mpc and isl of the toolchain itself
         export LD_LIBRARY_PATH=$HOST/lib
+        # MAME takes the SDL flags from $SDL_INSTALL_ROOT/bin/sdl2-config,
+        # which the trimmed sysroot lacks (without it SDL2 isn't linked)
+        if [ ! -x "$STAGING/usr/bin/sdl2-config" ]; then
+          mkdir -p "$STAGING/usr/bin"
+          printf '%s\n' '#!/bin/sh' \
+            "for a in \"\$@\"; do case \"\$a\" in" \
+            "--cflags) echo \"-I$STAGING/usr/include/SDL2 -D_REENTRANT\" ;;" \
+            "--libs|--static-libs) echo \"-L$STAGING/usr/lib -lSDL2\" ;;" \
+            "--version) echo 2.32.8 ;;" \
+            "esac; done" > "$STAGING/usr/bin/sdl2-config"
+          chmod +x "$STAGING/usr/bin/sdl2-config"
+        fi
         PATH="$HOST/bin:$PATH" \
         SYSROOT="$STAGING" \
         CFLAGS="--sysroot=$STAGING -I$STAGING/usr/include/pipewire-0.3 -I$STAGING/usr/include/spa-0.2 -I$TTF/include" \
