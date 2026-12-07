@@ -364,6 +364,17 @@ struct voodoo_vk::impl : vk3d_context
 	size_t idle_check = 0;      // triangles in the batch when the GPU is next checked for idleness
 	std::vector<u32> pixel_data;
 	std::vector<command> commands;
+
+	// pixels written through the LFB, gathered per kind (colour, depth) until
+	// something else is drawn: games writing colour and depth together would
+	// otherwise alternate them, one draw per pixel (Vapor TRX: 100k per batch)
+	struct lfb_run
+	{
+		command cmd{};
+		std::vector<u32> data;
+		bool active = false;
+	};
+	lfb_run lfb_runs[2];
 	bool textured_pending = false;
 
 	// time spent waiting for the GPU, shown with -verbose
@@ -399,7 +410,9 @@ struct voodoo_vk::impl : vk3d_context
 	u32 lookup_index(int tmu, rasterizer_texture const &tex);
 	u32 fog_table(u8 const *blend, u8 const *delta);
 	void texture_block(u32 *block, int tmu, rasterizer_texture const &tex, u32 texmode, s64 const *iter);
-	void add(command const &cmd);
+	void add(command const &cmd, bool send = true);
+	void lfb_pixel(int which, command const &templ, u32 xy, u16 value);
+	void lfb_commit();
 	VkRect2D clip(int buffer, s32 left, s32 top, s32 right, s32 bottom) const; // right/bottom exclusive
 	void add_copy(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride);
 	int narrow_target(u32 address, u32 rowpixels);
@@ -1257,6 +1270,7 @@ void voodoo_vk::impl::wait_all()
 void voodoo_vk::impl::reset_batch()
 {
 	commands.clear();
+	lfb_runs[0].active = lfb_runs[1].active = false;
 	record_data.clear();
 	offset_data.clear();
 	idle_check = 0;
@@ -1352,8 +1366,53 @@ VkRect2D voodoo_vk::impl::clip(int buffer, s32 left, s32 top, s32 right, s32 bot
 }
 
 
-void voodoo_vk::impl::add(command const &cmd)
+void voodoo_vk::impl::lfb_pixel(int which, command const &templ, u32 xy, u16 value)
 {
+	lfb_run &run = lfb_runs[which];
+	if (run.active && ((run.cmd.buffer != templ.buffer) || std::memcmp(&run.cmd.rect, &templ.rect, sizeof(VkRect2D))))
+		lfb_commit();
+	if (!run.active)
+	{
+		run.cmd = templ;
+		run.data.clear();
+		run.data.reserve(65536);
+		run.active = true;
+	}
+	run.data.push_back(xy);
+	run.data.push_back(value);
+	if (which == 0)
+		versions[templ.buffer]++;   // read-backs of the buffer are out of date now
+	if (lfb_runs[0].data.size() + lfb_runs[1].data.size() >= 2 * 262144)
+	{
+		lfb_commit();
+		send_when_due();
+	}
+}
+
+
+void voodoo_vk::impl::lfb_commit()
+{
+	// colour and depth written through the LFB never affect each other: their
+	// order between them does not matter
+	for (lfb_run &run : lfb_runs)
+	{
+		if (!run.active)
+			continue;
+		run.active = false;
+		run.cmd.first = u32(pixel_data.size() / 2);
+		run.cmd.count = u32(run.data.size() / 2);
+		pixel_data.insert(pixel_data.end(), run.data.begin(), run.data.end());
+		add(run.cmd, false);
+	}
+}
+
+
+void voodoo_vk::impl::add(command const &cmd, bool send)
+{
+	// anything else drawn comes after the pixels written through the LFB
+	if ((cmd.type != CMD_LFB_COLOR) && (cmd.type != CMD_LFB_DEPTH))
+		lfb_commit();
+
 	// drawing into a narrow target: the one drawn before is written back
 	// first, and the memory loaded if it changed under the image
 	bool const draw = (cmd.type == CMD_TRIANGLES) || (cmd.type == CMD_CLEAR) || (cmd.type == CMD_LFB_COLOR) || (cmd.type == CMD_LFB_DEPTH);
@@ -1405,12 +1464,14 @@ void voodoo_vk::impl::add(command const &cmd)
 				(last.first + last.count == cmd.first) && !std::memcmp(&last.rect, &cmd.rect, sizeof(VkRect2D)))
 		{
 			last.count += cmd.count;
-			send_when_due();
+			if (send)
+				send_when_due();
 			return;
 		}
 	}
 	commands.push_back(cmd);
-	send_when_due();
+	if (send)
+		send_when_due();
 }
 
 
@@ -1428,7 +1489,7 @@ void voodoo_vk::impl::send_when_due()
 		slot const &last = slots[(next_slot + SLOTS - 1) % SLOTS];
 		idle = !last.busy || (vkGetFenceStatus(device, last.fence) == VK_SUCCESS);
 	}
-	if (idle || (triangles >= 4096) || (pixel_data.size() >= 2 * 16384) || (lookup_data.size() >= VKL_STATIC_SIZE + 65536))
+	if (idle || (triangles >= 4096) || (pixel_data.size() >= 2 * 262144) || (lookup_data.size() >= VKL_STATIC_SIZE + 65536))
 		flush(-1, false);
 }
 
@@ -1467,6 +1528,7 @@ void voodoo_vk::impl::begin_pass(VkCommandBuffer cmd, int buffer)
 
 bool voodoo_vk::impl::flush(int readback_index, bool wait, vk3d_share::target *shared, s32 sx, s32 sy)
 {
+	lfb_commit();
 	if (commands.empty() && (readback_index < 0))
 		return true;
 	if (!width)
@@ -2353,15 +2415,21 @@ void voodoo_vk::write_color(int buffer, s32 x, s32 scry, u16 value)
 	impl &s = *m;
 	if ((buffer < 0) || (buffer > 2) || !s.width || (x < 0) || (scry < 0) || (x >= s32(s.rowpixels)) || (scry >= s32(s.rows)))
 		return;
+
+	// the next pixel of the run being gathered (games write whole frames)
+	impl::lfb_run &run = s.lfb_runs[0];
+	if (run.active && (run.cmd.buffer == buffer) && (run.data.size() < 2 * 131072))
+	{
+		run.data.push_back(u32(x) | (u32(scry) << 16));
+		run.data.push_back(value);
+		s.versions[buffer]++;
+		return;
+	}
 	command cmd{};
 	cmd.type = CMD_LFB_COLOR;
 	cmd.buffer = s8(buffer);
 	cmd.rect = s.clip(buffer, 0, 0, s.width, s.height);
-	cmd.first = u32(s.pixel_data.size() / 2);
-	cmd.count = 1;
-	s.pixel_data.push_back(u32(x) | (u32(scry) << 16));
-	s.pixel_data.push_back(value);
-	s.add(cmd);
+	s.lfb_pixel(0, cmd, u32(x) | (u32(scry) << 16), value);
 }
 
 
@@ -2371,17 +2439,23 @@ void voodoo_vk::write_depth(s32 x, s32 scry, u16 value)
 	if (!s.width || (x < 0) || (scry < 0) || (x >= s32(s.rowpixels)) || (scry >= s32(s.rows)))
 		return;
 
+	// the next pixel of the run being gathered, through the same buffer
+	impl::lfb_run &run = s.lfb_runs[1];
+	if (run.active && (!s.lfb_runs[0].active || (s.lfb_runs[0].cmd.buffer == run.cmd.buffer)) && (run.data.size() < 2 * 131072))
+	{
+		run.data.push_back(u32(x) | (u32(scry) << 16));
+		run.data.push_back(value);
+		return;
+	}
+
 	// the depth image is shared by the main buffers: draw it through whichever
 	// copy of a colour buffer is current (not a narrow target, which has its own)
+	int const current = s.lfb_runs[0].active ? s.lfb_runs[0].cmd.buffer : s.lfb_runs[1].active ? s.lfb_runs[1].cmd.buffer : s.commands.empty() ? 0 : s.commands.back().buffer;
 	command cmd{};
 	cmd.type = CMD_LFB_DEPTH;
-	cmd.buffer = (s.commands.empty() || (s.commands.back().buffer >= MAIN_TARGETS) || !s.target_width[s.commands.back().buffer]) ? 0 : s.commands.back().buffer;
+	cmd.buffer = ((current >= MAIN_TARGETS) || !s.target_width[current]) ? 0 : current;
 	cmd.rect = s.clip(cmd.buffer, 0, 0, s.width, s.height);
-	cmd.first = u32(s.pixel_data.size() / 2);
-	cmd.count = 1;
-	s.pixel_data.push_back(u32(x) | (u32(scry) << 16));
-	s.pixel_data.push_back(value);
-	s.add(cmd);
+	s.lfb_pixel(1, cmd, u32(x) | (u32(scry) << 16), value);
 }
 
 
@@ -2452,6 +2526,7 @@ bool voodoo_vk::read(int buffer, bitmap_rgb32 &dest, rectangle const &hclip, s32
 
 void voodoo_vk::impl::add_copy(int buffer, s32 sx, s32 sy, u32 width, u32 height, u32 dest, u32 stride)
 {
+	lfb_commit();
 	command *const last = commands.empty() ? nullptr : &commands.back();
 	bool merged = false;
 	if (last && (last->type == CMD_COPY) && (last->buffer == buffer) && (last->stride == stride) && (last->rect.offset.x == sx) &&
@@ -2738,6 +2813,7 @@ bool voodoo_vk::move_within(int buffer, s32 sx, s32 sy, u32 width, u32 height, s
 
 	// strips moved by the same offset that continue the previous move (a
 	// shift of rows: no strip reads what another wrote) are one move
+	s.lfb_commit();
 	if (!s.commands.empty())
 	{
 		command &last = s.commands.back();
