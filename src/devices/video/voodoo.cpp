@@ -1775,19 +1775,29 @@ void voodoo_1_device::internal_lfb_w(offs_t offset, u32 data, u32 mem_mask)
 				// make sure we have an aux buffer to write to
 				if (depth != nullptr && depth + pix < end)
 				{
+					bool written = false;
 					if (fbzmode.enable_alpha_planes())
 					{
 						// write to the alpha buffer
 						if ((mask & LFB_ALPHA_PRESENT_0) != 0)
+						{
 							depth[pix] = pixel.a();
+							written = true;
+						}
 					}
 					else
 					{
 						// write to the depth buffer
 						if ((mask & (LFB_DEPTH_PRESENT_0 | LFB_DEPTH_PRESENT_MSW_0)) != 0)
+						{
 							depth[pix] = src_depth[pix];
+							written = true;
+						}
 					}
-					if (m_hires_scale > 1)
+					// only what was written: with -hires3d on the GPU the native
+					// value may be stale (Bio F.R.E.A.K.S's colour-only writes
+					// put old depth under its character wheel)
+					if (written && (m_hires_scale > 1))
 						hires_pixel(depthbuf, x, scry);
 				}
 
