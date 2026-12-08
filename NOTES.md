@@ -1599,3 +1599,28 @@ known).
   exact; blended ones (rain, fog) up to one 5-bit step brighter, since the
   hardware truncates each blend to 15 bits and the GPU blends at 8 bits.
   x2 runs at about 300% headless.
+
+### Continued, 2026-12-08: Konami Cobra (Racing Jam DX, Fighting Wu-Shu) on Vulkan (`cobra_vk`)
+
+- `src/mame/konami/cobra_vk.{h,cpp}`, shaders in
+  `src/mame/konami/cobra_vk_shaders` (compiled with `-I .` like the
+  others). Built on `k001005_vk`: a front and a back page and a depth image
+  at N times the 512x400 frame buffer, triangles drawn with `noperspective`
+  attributes (the software renderer interpolates z, 1/z, u/z, v/z and the
+  Gouraud colour linearly in screen space), depth = Z * 2^-24 (exact), the
+  cleared Z (1e7) scaled the same way, depth clamping beyond it.
+- `tri.frag` ports `render_color_scan` and `render_texture_scan`: texel
+  fetch from texture RAM (RGBA4444 or RGBA5551), `rgbaint_t::bilinear_filter`,
+  alpha test, Gouraud modulation, blend against the frame buffer as
+  colour + factor * destination (dual-source blending), zmode 7 = no test.
+- Texture RAM (4 MB) is uploaded in 16 KB pages written since the previous
+  batch (the pending triangles are sent first). The buffer flip swaps the
+  pages and clears the new back one with the depth; E8 pixel writes into the
+  front or back buffer, points and lines become span draws.
+- The screen is composed on the GPU from the native PSAC back layer, the
+  page shown (pixels of value 0 transparent, as copybitmap_trans) and the
+  opaque pixels of the native PSAC front layer; read back, or copied into a
+  texture of the display, waited for in the frame's ready callback. The
+  native frame buffers are still drawn in software (E9 pixel reads).
+- Headless (whole frame read back every frame): bujutsu 60 s of attract at
+  134% at x2, 115% at x4.

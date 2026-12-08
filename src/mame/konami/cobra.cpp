@@ -316,6 +316,7 @@
 
 #include "emu.h"
 
+#include "cobra_vk.h"
 #include "k001604.h"
 #include "konppc_jvshost.h"
 #include "windy2.h"
@@ -330,8 +331,11 @@
 #include "video/poly.h"
 #include "video/rgbutil.h"
 
+#include "emuopts.h"
 #include "emupal.h"
+#include "hires3d.h"
 #include "screen.h"
+#include "vk3d.h"
 #include "speaker.h"
 
 #include "corefloat.h"
@@ -418,6 +422,9 @@ public:
 	void gfx_write_reg(uint64_t data);
 
 	void display(bitmap_rgb32 *bitmap, const rectangle &cliprect);
+	bool display_front() const { return (m_gfx_display & 0x4) != 0; }
+	const uint32_t *texture_ram() const { return m_texture_ram.get(); }
+	void plot(int x, int y, uint32_t color);
 	inline rgb_t texture_fetch(uint32_t address, int u, int v, int width, int height, int format);
 
 private:
@@ -613,6 +620,13 @@ public:
 	void racjamdx_patch_sub();
 
 	std::unique_ptr<cobra_renderer> m_renderer;
+
+	// -hires3d: the 3D also drawn on the GPU at m_hires->scale(), the screen
+	// composed there from the native PSAC layers
+	std::unique_ptr<hires3d_output> m_hires;
+	std::unique_ptr<cobra_vk> m_vk;
+	bitmap_rgb32 m_hires_back;
+	bitmap_rgb32 m_hires_front;
 
 	std::unique_ptr<cobra_fifo> m_gfxfifo_in;
 	std::unique_ptr<cobra_fifo> m_gfxfifo_out;
@@ -930,9 +944,15 @@ void cobra_renderer::draw_point(const rectangle &visarea, vertex_t &v, uint32_t 
 	if (x >= visarea.min_x && x <= visarea.max_x &&
 		y >= visarea.min_y && y <= visarea.max_y)
 	{
-		uint32_t *const fb = &m_backbuffer->pix(y);
-		fb[x] = color;
+		plot(x, y, color);
 	}
+}
+
+void cobra_renderer::plot(int x, int y, uint32_t color)
+{
+	m_backbuffer->pix(y, x) = color;
+	if (m_cobra.m_vk)
+		m_cobra.m_vk->pixels(cobra_vk::BACK, x, y, 1, &color, true);
 }
 
 void cobra_renderer::draw_line(const rectangle &visarea, vertex_t &v1, vertex_t &v2)
@@ -958,8 +978,7 @@ void cobra_renderer::draw_line(const rectangle &visarea, vertex_t &v1, vertex_t 
 		{
 			int y = y1 + (dy * (float)(x - x1) / (float)(dx));
 
-			uint32_t *const fb = &m_backbuffer->pix(y);
-			fb[x] = color;
+			plot(x, y, color);
 
 			x++;
 		}
@@ -971,8 +990,7 @@ void cobra_renderer::draw_line(const rectangle &visarea, vertex_t &v1, vertex_t 
 		{
 			int x = x1 + (dx * (float)(y - y1) / (float)(dy));
 
-			uint32_t *const fb = &m_backbuffer->pix(y);
-			fb[x] = color;
+			plot(x, y, color);
 
 			y++;
 		}
@@ -990,10 +1008,51 @@ void cobra_state::video_start()
 
 	m_renderer = std::make_unique<cobra_renderer>(*this, *m_screen);
 	m_renderer->gfx_init();
+
+	// -hires3d: on the GPU unless -hires3d_renderer is software
+	m_hires = std::make_unique<hires3d_output>(*m_screen);
+	if ((m_hires->scale() > 1) && (strcmp(machine().options().value(OPTION_HIRES3D_RENDERER), "software") != 0))
+	{
+		std::string error;
+		m_vk = cobra_vk::create(m_hires->scale(), 512, 400, m_renderer->texture_ram(), error);
+		if (m_vk)
+			osd_printf_verbose("cobra: hires3d drawn with Vulkan on %s\n", m_vk->device_name());
+		else
+			osd_printf_verbose("cobra: hires3d drawn in software (%s)\n", error);
+	}
 }
 
 uint32_t cobra_state::screen_update_cobra(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
+	if (m_hires->active() && m_vk)
+	{
+		// on the GPU: the native PSAC layers and the frame buffer shown are
+		// composed there
+		if ((m_hires_back.width() != bitmap.width()) || (m_hires_back.height() != bitmap.height()))
+		{
+			m_hires_back.allocate(bitmap.width(), bitmap.height());
+			m_hires_front.allocate(bitmap.width(), bitmap.height());
+		}
+		m_hires_back.fill(0, cliprect);
+		m_hires_front.fill(0, cliprect);
+		if (m_has_psac)
+		{
+			m_k001604->draw_back_layer(screen, m_hires_back, cliprect);
+			m_k001604->draw_front_layer(screen, m_hires_front, cliprect);
+		}
+		bitmap_rgb32 *const frame = m_vk->compose(m_renderer->display_front() ? cobra_vk::FRONT : cobra_vk::BACK, m_hires_back, m_hires_front, screen.visible_area());
+		if (frame)
+		{
+			m_hires->use_frame(*frame, [this] () { if (m_vk) m_vk->frame_ready(); }, m_vk->shared_texture(frame));
+			m_hires->frame_done(cliprect);
+			return 0;
+		}
+
+		// the GPU failed: continue in software
+		osd_printf_warning("cobra: Vulkan failed, hires3d continues in software\n");
+		m_vk.reset();
+	}
+
 	if (m_has_psac)
 		m_k001604->draw_back_layer(screen, bitmap, cliprect);
 
@@ -1001,6 +1060,13 @@ uint32_t cobra_state::screen_update_cobra(screen_device &screen, bitmap_rgb32 &b
 
 	if (m_has_psac)
 		m_k001604->draw_front_layer(screen, bitmap, cliprect);
+
+	if (m_hires->active())
+	{
+		// the native screen magnified
+		m_hires->upscale(bitmap, m_hires->frame_bitmap(), cliprect, false);
+		m_hires->frame_done(cliprect);
+	}
 	return 0;
 }
 
@@ -2089,6 +2155,8 @@ void cobra_renderer::gfx_write_reg(uint64_t data)
 		case 0x0010:        // Racing Jam DX
 		{
 			m_gfx_display = data;
+			if (m_cobra.m_vk)
+				m_cobra.m_vk->flip();
 			copybitmap_trans(*m_framebuffer, *m_backbuffer, 0, 0, 0, 0, m_framebuffer_size, 0);
 			m_backbuffer->fill(0xff000000, m_framebuffer_size);
 
@@ -2396,6 +2464,29 @@ void cobra_renderer::gfx_fifo_exec()
 				extra.tex_address = (m_gfx_gram[(0x2914 + (texture << 7)) / 4] >> 12) & 0xfffff;
 
 
+				// -hires3d: the triangles also drawn on the GPU
+				if (m_cobra.m_vk && (((w1 >> 24) & 0xf) == 0x0))
+				{
+					cobra_vk::poly p{};
+					p.texture = (w2 & 0x00200000) != 0;
+					p.alpha_test = extra.alpha_test != 0;
+					p.zmode = extra.zmode;
+					p.tex_format = (extra.tex_format >> 2) & 0x7;
+					p.tex_address = extra.tex_address;
+					p.tex_width = 1 << ((extra.tex_format >> 28) & 0xf);
+					p.tex_height = 1 << ((extra.tex_format >> 24) & 0xf);
+					for (int i = 2; i < units; i++)
+					{
+						cobra_vk::vertex hv[3];
+						for (int k = 0; k < 3; k++)
+						{
+							vertex_t const &sv = vert[i - 2 + k];
+							hv[k] = { sv.x, sv.y, sv.p[POLY_Z], sv.p[POLY_W], sv.p[POLY_U], sv.p[POLY_V], sv.p[POLY_R], sv.p[POLY_G], sv.p[POLY_B], sv.p[POLY_A] };
+						}
+						m_cobra.m_vk->triangle(p, hv);
+					}
+				}
+
 				// render
 				switch ((w1 >> 24) & 0xf)
 				{
@@ -2506,6 +2597,11 @@ void cobra_renderer::gfx_fifo_exec()
 					buffer[x+1] = (uint32_t)(param[1]);
 					buffer[x+2] = (uint32_t)(param[2]);
 					buffer[x+3] = (uint32_t)(param[3]);
+
+					// -hires3d: the frame buffer writes also on the GPU
+					uint32_t const target = m_gfx_gram[0x80104/4];
+					if (m_cobra.m_vk && ((target == 0x800000) || (target == 0x200000)))
+						m_cobra.m_vk->pixels((target == 0x800000) ? cobra_vk::FRONT : cobra_vk::BACK, x, y, 4, &buffer[x], false);
 
 					//printf("gfx: fb write %d, %d: %08X %08X %08X %08X\n", x, y, (uint32_t)(param[0]), (uint32_t)(param[1]), (uint32_t)(param[2]), (uint32_t)(param[3]));
 
@@ -2732,6 +2828,8 @@ void cobra_renderer::gfx_fifo_exec()
 					fifo_in->pop(nullptr, &param);
 					m_cobra.m_gfx_re_word_count++;
 
+					if (m_cobra.m_vk)
+						m_cobra.m_vk->texture_written(m_texram_ptr);
 					m_texture_ram[m_texram_ptr] = (uint32_t)(param);
 					m_texram_ptr++;
 				}
