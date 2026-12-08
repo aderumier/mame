@@ -1162,9 +1162,6 @@ void cobra_state::m2sfifo_event_callback(cobra_fifo::EventType event)
 				m_maincpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
 			}
 
-			// EXISR needs to update for the *next* instruction during FIFO tests
-			// TODO: try to abort the timeslice before the next instruction?
-			m_subcpu->set_state_int(PPC_EXISR, m_subcpu->state_int(PPC_EXISR) & ~0x10);
 			break;
 		}
 
@@ -3045,6 +3042,17 @@ void cobra_state::racjamdx_patch_sub()
 			sub_ram[queue_offs[i] / 4] = queue_new[i];
 		m_subcpu->signal_external_write(0x105d8, 8);
 		m_subcpu->signal_external_write(0x10790, 0x20);
+	}
+
+	// an input line cleared by the sub board itself (reading the vblank
+	// status, emptying the main-to-sub FIFO) is cleared at the next
+	// synchronisation, so it can still take that interrupt and find no
+	// source: let its external interrupt dispatcher return without an error
+	// then (it is fatal otherwise)
+	if (sub_ram[0x2090 / 4] == 0x3860ffff)
+	{
+		sub_ram[0x2090 / 4] = 0x38600000;   // li r3,0
+		m_subcpu->signal_external_write(0x2090, 4);
 	}
 }
 
