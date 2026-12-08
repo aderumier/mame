@@ -595,6 +595,7 @@ public:
 	void sub_jvs_w(uint8_t data);
 
 	void ide_interrupt(int state);
+	void racjamdx_patch_sub();
 
 	std::unique_ptr<cobra_renderer> m_renderer;
 
@@ -642,6 +643,7 @@ public:
 	int m_gfx_debug_state_wc = 0;
 
 	uint32_t m_sub_interrupt = 0;
+	bool m_racjamdx_patch_sub = false;
 
 	// ADC1038 on the sub board (Racing Jam DX: steering, pedals), wired to
 	// the configuration register: DI and CLK written, DO and SARS read
@@ -3013,8 +3015,44 @@ void cobra_state::ide_interrupt(int state)
 }
 
 
+// Racing Jam DX: patches to the sub board's program, once it is loaded
+void cobra_state::racjamdx_patch_sub()
+{
+	uint32_t *const sub_ram = reinterpret_cast<uint32_t *>(m_sub_ram.target());
+
+	// the disk request queue (32 entries) is indexed from 0 until it
+	// empties; it does not empty while the main board loads files during the
+	// sound sample upload at boot, and the index runs past it into the ATA
+	// driver's state (a course file is then not read, and the main board
+	// crashes on it): make the indices wrap
+	static const uint32_t queue_offs[] = { 0x105d8, 0x105dc, 0x10790, 0x10798, 0x1079c, 0x107a0, 0x107a4, 0x107a8 };
+	static const uint32_t queue_old[] = { 0x91240018, 0x83640018, 0x40820014, 0x801f0018, 0x901f001c, 0x48000010, 0x801f001c, 0x30000001 };
+	static const uint32_t queue_new[] = {
+		0x553b06fe,     // rlwinm r27,r9,0,27,31    head = (head + 1) & 31
+		0x93640018,     // stw r27,0x18(r4)
+		0x40820010,     // bne 0x800107a0
+		0x901f001c,     // stw r0,0x1c(r31)         emptied: tail = head = -1
+		0x48000014,     // b 0x800107b0
+		0x801f001c,     // lwz r0,0x1c(r31)
+		0x30000001,     // addic r0,r0,1
+		0x540006fe };   // rlwinm r0,r0,0,27,31     tail = (tail + 1) & 31
+	bool queue_found = true;
+	for (int i = 0; i < std::size(queue_offs); i++)
+		queue_found = queue_found && (sub_ram[queue_offs[i] / 4] == queue_old[i]);
+	if (queue_found)
+	{
+		for (int i = 0; i < std::size(queue_offs); i++)
+			sub_ram[queue_offs[i] / 4] = queue_new[i];
+		m_subcpu->signal_external_write(0x105d8, 8);
+		m_subcpu->signal_external_write(0x10790, 0x20);
+	}
+}
+
 INTERRUPT_GEN_MEMBER(cobra_state::cobra_vblank)
 {
+	if (m_racjamdx_patch_sub)
+		racjamdx_patch_sub();
+
 	// the sub board gets vblank on its IRQ4 (status bit 5, active low)
 	m_sub_interrupt &= ~0x20;
 	m_subcpu->set_input_line(PPC_IRQ_LINE_4, ASSERT_LINE);
@@ -3286,6 +3324,8 @@ void cobra_state::init_bujutsu()
 void cobra_state::init_racjamdx()
 {
 	init_cobra();
+
+	m_racjamdx_patch_sub = true;
 
 	// HACK: ROM hacks for sub board...
 	{
