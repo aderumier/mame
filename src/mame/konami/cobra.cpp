@@ -436,6 +436,7 @@ private:
 
 	uint32_t m_gfx_register_select;
 	std::unique_ptr<uint64_t[]> m_gfx_register;
+	uint64_t m_gfx_display = 0;     // the last value written to the buffer flip register
 
 	uint32_t m_texram_ptr;
 
@@ -708,6 +709,14 @@ public:
 	void rf5c400_map(address_map &map) ATTR_COLD;
 };
 
+// the depth compare: zmode 7 always passes and leaves the depth buffer
+// alone (the 2D drawn over the 3D, Racing Jam DX's car select background);
+// the others (1, 2 and 3 seen) as less or equal
+static inline bool depth_test(uint32_t zmode, float z, float stored)
+{
+	return (zmode == 7) || (z <= stored);
+}
+
 void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent, const cobra_polydata &extradata, int threadid)
 {
 	uint32_t *const fb = &m_backbuffer->pix(scanline);
@@ -729,7 +738,7 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 
 	for (int x = extent.startx; x < extent.stopx; x++)
 	{
-		if (z <= zb[x] || zmode == 7)
+		if (depth_test(zmode, z, zb[x]))
 		{
 			uint32_t r = (int)(gr);
 			uint32_t g = (int)(gg);
@@ -743,7 +752,8 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 			g <<= 8;
 
 			fb[x] = 0xff000000 | r | g | b;
-			zb[x] = z;
+			if (zmode != 7)
+				zb[x] = z;
 		}
 
 		z += dz;
@@ -826,7 +836,7 @@ void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &exten
 	{
 		int iu, iv;
 
-		if (z <= zb[x] || zmode == 7)
+		if (depth_test(zmode, z, zb[x]))
 		{
 			float oow;
 
@@ -892,7 +902,8 @@ void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &exten
 				g <<= 8;
 
 				fb[x] = 0xff000000 | r | g | b;
-				zb[x] = z;
+				if (zmode != 7)
+					zb[x] = z;
 			}
 		}
 
@@ -1949,7 +1960,7 @@ void cobra_state::cobra_sub_map(address_map &map)
 
 void cobra_renderer::display(bitmap_rgb32 *bitmap, const rectangle &cliprect)
 {
-	if (m_gfx_register[0] & 0x4)
+	if (m_gfx_display & 0x4)
 	{
 		copybitmap_trans(*bitmap, *m_framebuffer, 0, 0, cliprect.min_x, cliprect.min_y, cliprect, 0);
 	}
@@ -2070,8 +2081,10 @@ void cobra_renderer::gfx_write_reg(uint64_t data)
 {
 	switch (m_gfx_register_select)
 	{
-		case 0x0000:
+		case 0x0000:        // Fighting Wu-Shu
+		case 0x0010:        // Racing Jam DX
 		{
+			m_gfx_display = data;
 			copybitmap_trans(*m_framebuffer, *m_backbuffer, 0, 0, 0, 0, m_framebuffer_size, 0);
 			m_backbuffer->fill(0xff000000, m_framebuffer_size);
 
@@ -2276,6 +2289,11 @@ void cobra_renderer::gfx_fifo_exec()
 				{
 					vp_width = 256.0f;
 					vp_center_x = 256.0f;
+				}
+				if (vp_height == 0.0f)
+				{
+					vp_height = -200.0f;
+					vp_center_y = 200.0f;
 				}
 
 				if (LOG_DRAW_COMMANDS) m_cobra.logerror("--- Draw command %08X %08X ---\n", w1, w2);
