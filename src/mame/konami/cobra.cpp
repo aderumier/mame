@@ -644,7 +644,8 @@ public:
 	enum
 	{
 		MAIN_INT_M2S = 0x01,
-		MAIN_INT_S2M = 0x02
+		MAIN_INT_S2M = 0x02,
+		MAIN_INT_VBLANK = 0x04
 	};
 
 	uint8_t m_m2s_int_enable = 0;
@@ -655,6 +656,8 @@ public:
 	uint8_t m_s2m_int_mode = 0;
 
 	uint8_t m_main_int_active = 0;
+	bool m_main_irq = false;
+	void update_main_irq();
 
 	// The BIOS handshakes between the main and GFX CPUs through one word near the top of GFX RAM bank 1
 	static constexpr offs_t MAILBOX_MAIN_ADDR = 0xc7ff7ffc;     // as the main CPU sees it
@@ -1290,13 +1293,8 @@ void cobra_state::m2sfifo_event_callback(cobra_fifo::EventType event)
 				m_maincpu->spin_until_time(attotime::from_usec(1));
 			}
 
-			if (m_m2s_int_enable & 0x80)
-			{
-				if (!m_m2s_int_mode)
-					m_main_int_active |= MAIN_INT_M2S;
-
-				m_maincpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
-			}
+			m_main_int_active |= MAIN_INT_M2S;
+			update_main_irq();
 
 			break;
 		}
@@ -1315,6 +1313,7 @@ void cobra_state::s2mfifo_event_callback(cobra_fifo::EventType event)
 	{
 		case cobra_fifo::EVENT_EMPTY:
 			m_main_int_active &= ~MAIN_INT_S2M;
+			update_main_irq();
 			break;
 
 		case cobra_fifo::EVENT_HALF_FULL:
@@ -1444,6 +1443,7 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 
 		if (!m_m2s_int_mode)
 			m_main_int_active &= ~MAIN_INT_M2S;
+		update_main_irq();
 
 		m_subcpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
 
@@ -1486,6 +1486,8 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 			}
 		}
 
+		update_main_irq();
+
 		m_comram_page = ((data >> 32) & 0x80) ? 1 : 0;
 	}
 	if (ACCESSING_BITS_24_31)
@@ -1500,10 +1502,8 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 		m_vblank_enable = (uint8_t)(data >> 24);
 
 		if ((m_vblank_enable & 0x80) == 0)
-		{
-			// clear the interrupt
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
-		}
+			m_main_int_active &= ~MAIN_INT_VBLANK;     // acknowledge
+		update_main_irq();
 	}
 	if (ACCESSING_BITS_16_23)
 	{
@@ -1517,12 +1517,8 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 		m_s2m_int_enable = (uint8_t)(data >> 16);
 
 		if ((m_s2m_int_enable & 0x80) == 0)
-		{
 			m_main_int_active &= ~MAIN_INT_S2M;
-
-			// clear the interrupt
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
-		}
+		update_main_irq();
 	}
 	if (ACCESSING_BITS_8_15)
 	{
@@ -1543,12 +1539,8 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 		m_m2s_int_enable = (uint8_t)(data);
 
 		if ((m_m2s_int_enable & 0x80) == 0)
-		{
 			m_main_int_active &= ~MAIN_INT_M2S;
-
-			// clear the interrupt
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
-		}
+		update_main_irq();
 	}
 
 	if (ACCESSING_BITS_56_63)
@@ -1778,12 +1770,7 @@ void cobra_state::sub_mainbd_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 		m_s2mfifo->push(m_subcpu.target(), (uint8_t)(data >> 24));
 
 		m_main_int_active |= MAIN_INT_S2M;
-
-		// fire off an interrupt if enabled
-		if (m_s2m_int_enable & 0x80)
-		{
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
-		}
+		update_main_irq();
 	}
 	if (ACCESSING_BITS_16_23)
 	{
@@ -3283,8 +3270,24 @@ INTERRUPT_GEN_MEMBER(cobra_state::cobra_vblank)
 	m_subcpu->set_input_line(PPC_IRQ_LINE_4, ASSERT_LINE);
 	if (m_vblank_enable & 0x80)
 	{
-		device.execute().set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
+		m_main_int_active |= MAIN_INT_VBLANK;
+		update_main_irq();
 		m_gfx_unk_flag = 0x80;
+	}
+}
+
+// the main board's IRQ0 is the OR of its enabled sources: vblank, until
+// acknowledged by clearing its enable, and the sub-to-main and
+// main-to-sub FIFOs
+void cobra_state::update_main_irq()
+{
+	bool const irq = (m_main_int_active & MAIN_INT_VBLANK) ||
+			((m_main_int_active & MAIN_INT_S2M) && (m_s2m_int_enable & 0x80)) ||
+			((m_main_int_active & MAIN_INT_M2S) && (m_m2s_int_enable & 0x80));
+	if (irq != m_main_irq)
+	{
+		m_main_irq = irq;
+		m_maincpu->set_input_line(INPUT_LINE_IRQ0, irq ? ASSERT_LINE : CLEAR_LINE);
 	}
 }
 
