@@ -1832,9 +1832,10 @@ void cobra_state::sub_comram_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 
 void cobra_state::sub_psac_palette_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
+	// 24-bit colours: RRGGBB in the top three bytes
 	COMBINE_DATA(&m_generic_paletteram_32[offset]);
 	data = m_generic_paletteram_32[offset];
-	m_palette->set_pen_color(offset, pal5bit(data >> 10), pal5bit(data >> 5), pal5bit(data >> 0));
+	m_palette->set_pen_color(offset, uint8_t(data >> 24), uint8_t(data >> 16), uint8_t(data >> 8));
 }
 
 uint32_t cobra_state::sub_psac2_r()
