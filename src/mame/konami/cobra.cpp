@@ -499,6 +499,20 @@ public:
 	bool is_full();
 	void flush();
 
+	// grows the FIFO, keeping what it holds
+	void resize(int size)
+	{
+		if (size <= m_size)
+			return;
+		auto data = std::make_unique<uint64_t[]>(size);
+		for (int i = 0; i < m_num; i++)
+			data[i] = m_data[(m_rpos + i) % m_size];
+		m_data = std::move(data);
+		m_size = size;
+		m_rpos = 0;
+		m_wpos = m_num % m_size;
+	}
+
 private:
 	int m_size;
 	int m_wpos;
@@ -3042,6 +3056,13 @@ void cobra_state::racjamdx_patch_sub()
 			sub_ram[queue_offs[i] / 4] = queue_new[i];
 		m_subcpu->signal_external_write(0x105d8, 8);
 		m_subcpu->signal_external_write(0x10790, 0x20);
+
+		// the main and sub boards both send with interrupts disabled, and
+		// the sub board answers each link status request from the main
+		// board with 2052 bytes: with 2048-byte FIFOs they block each other.
+		// The boot ROMs have tested the FIFOs by now; make them larger.
+		m_m2sfifo->resize(0x10000);
+		m_s2mfifo->resize(0x10000);
 	}
 
 	// an input line cleared by the sub board itself (reading the vblank
