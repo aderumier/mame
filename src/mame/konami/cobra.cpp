@@ -557,6 +557,7 @@ public:
 		m_gfx_ram1(*this, "gfx_main_ram_1"),
 		m_analog(*this, "ANALOG%u", 0U),
 		m_lan_in(*this, "LAN"),
+		m_sub_in(*this, "SUB_IN"),
 		m_mailbox_timeout(nullptr),
 		m_mailbox_posted(false)
 	{
@@ -578,8 +579,9 @@ public:
 	required_shared_ptr<uint32_t> m_sub_ram;
 	required_shared_ptr<uint64_t> m_gfx_ram0;
 	required_shared_ptr<uint64_t> m_gfx_ram1;
-	optional_ioport_array<4> m_analog;
+	optional_ioport_array<5> m_analog;
 	optional_ioport m_lan_in;
+	optional_ioport m_sub_in;
 
 	uint64_t main_comram_r(offs_t offset, uint64_t mem_mask = ~0);
 	void main_comram_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
@@ -1819,6 +1821,11 @@ uint32_t cobra_state::sub_config_r(offs_t offset, uint32_t mem_mask)
 {
 	uint32_t r = 0;
 
+	if (ACCESSING_BITS_24_31)
+	{
+		// switches (Racing Jam DX: coins), active low
+		r |= (m_sub_in.read_safe(0) & 0xff) << 24;
+	}
 	if (ACCESSING_BITS_8_15)
 	{
 		r |= (0x2) << 8;        // if bit 0x2 is zero, maskrom boot
@@ -1870,7 +1877,7 @@ uint8_t cobra_state::adc_status()
 	if ((m_adc_cycle >= 9) && !m_adc_clk)
 	{
 		int const channel = m_adc_adr & 7;
-		m_adc_data = (channel < 4 && m_analog[channel].found()) ? (m_analog[channel]->read() & 0x3ff) : 0;
+		m_adc_data = (channel < 5 && m_analog[channel].found()) ? (m_analog[channel]->read() & 0x3ff) : 0;
 		if (channel == 0 && m_analog[0].found() && (std::abs(int(m_adc_data) - 0x200) < 0x20))
 		{
 			// nobody holds the wheel: the motor turns it (the game checks at
@@ -3120,8 +3127,23 @@ INPUT_PORTS_END
 
 INPUT_PORTS_START( racjamdx )
 	PORT_START("LAN")
-	PORT_BIT( 0xffff7fff, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	PORT_BIT( 0x00001fff, IP_ACTIVE_LOW, IPT_UNKNOWN )      // bits 4-6: the LAN board's video timing
+	PORT_BIT( 0x00002000, IP_ACTIVE_LOW, IPT_SERVICE1 ) PORT_NAME("Service Button")
+	PORT_BIT( 0x00004000, IP_ACTIVE_LOW, IPT_COIN1 )
 	PORT_SERVICE_NO_TOGGLE( 0x00008000, IP_ACTIVE_LOW )
+	PORT_BIT( 0x00ff0000, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	// the H-pattern gear shift: left and right select the column, up and
+	// down the gear (1-2, 3-4, 5-6)
+	PORT_BIT( 0x01000000, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT ) PORT_NAME("Gear Shift Left") PORT_CODE(KEYCODE_J)
+	PORT_BIT( 0x02000000, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_NAME("Gear Shift Right") PORT_CODE(KEYCODE_L)
+	PORT_BIT( 0x04000000, IP_ACTIVE_LOW, IPT_JOYSTICK_UP ) PORT_NAME("Gear Shift Up") PORT_CODE(KEYCODE_I)
+	PORT_BIT( 0x08000000, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN ) PORT_NAME("Gear Shift Down") PORT_CODE(KEYCODE_K)
+	PORT_BIT( 0x30000000, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	PORT_BIT( 0x40000000, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_NAME("View Change") PORT_CODE(KEYCODE_V)
+	PORT_BIT( 0x80000000, IP_ACTIVE_LOW, IPT_START1 )
+
+	PORT_START("SUB_IN")
+	PORT_BIT( 0xff, IP_ACTIVE_LOW, IPT_UNKNOWN )
 
 	PORT_START("ANALOG0")
 	PORT_BIT( 0x3ff, 0x200, IPT_PADDLE ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Steering Wheel")
@@ -3131,6 +3153,12 @@ INPUT_PORTS_START( racjamdx )
 
 	PORT_START("ANALOG2")
 	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL2 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Brake Pedal")
+
+	PORT_START("ANALOG3")
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL3 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Hand Brake Lever")
+
+	PORT_START("ANALOG4")
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL3 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Clutch Pedal") PORT_PLAYER(2) PORT_CODE_INC(KEYCODE_LSHIFT)
 INPUT_PORTS_END
 
 void cobra_state::ide_interrupt(int state)
