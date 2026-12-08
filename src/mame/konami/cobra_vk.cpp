@@ -1054,7 +1054,8 @@ void cobra_vk::triangle(poly const &p, vertex const *v)
 	if (s.failed)
 		return;
 	u32 const record = u32(s.records.size());
-	s.records.push_back((p.texture ? CF_TEXTURE : 0) | (p.alpha_test ? CF_ALPHATEST : 0) | ((p.tex_format & 7) << CF_FORMAT_SHIFT));
+	s.records.push_back((p.texture ? CF_TEXTURE : 0) | (p.alpha_test ? CF_ALPHATEST : 0) | ((p.tex_format & 7) << CF_FORMAT_SHIFT) |
+			((p.blend_src & 0xf) << CF_SRC_SHIFT) | ((p.blend_dst & 0xf) << CF_DST_SHIFT));
 	s.records.push_back(p.tex_address & (TEXTURE_WORDS - 1));
 	s.records.push_back(p.tex_width);
 	s.records.push_back(p.tex_height);

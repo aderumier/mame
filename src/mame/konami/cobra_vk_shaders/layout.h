@@ -18,6 +18,8 @@
 #define CF_TEXTURE      1u      // render_texture_scan, else render_color_scan
 #define CF_ALPHATEST    2u
 #define CF_FORMAT_SHIFT 4u      // (tex_format >> 2) & 7: 6 = RGBA4444, else RGBA5551
+#define CF_SRC_SHIFT    8u      // blend factors: 0 zero, 1 one, 4 alpha, 5 1 - alpha
+#define CF_DST_SHIFT    12u
 
 // vertex: x, y in target pixels, z, 1/z, u/z, v/z, r, g, b, a, record word
 #define CV_SIZE         12

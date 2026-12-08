@@ -368,6 +368,7 @@ struct cobra_polydata
 {
 	uint32_t alpha_test;
 	uint32_t zmode;
+	uint32_t blend;
 	uint32_t tex_format;
 	uint32_t tex_address;
 };
@@ -733,6 +734,33 @@ static inline bool depth_test(uint32_t zmode, float z, float stored)
 	return (zmode == 7) || (z <= stored);
 }
 
+// the blend mode: source and destination factors in bits 20-23 and 12-15
+// (0 zero, 1 one, 4 source alpha, 5 one minus source alpha, as in OpenGL);
+// 0 (before it is set) blends with the alpha of textures
+static inline void blend_factors(uint32_t blend, bool texture, int a, int &fs, int &fd)
+{
+	int src = (blend >> 20) & 0xf;
+	int dst = (blend >> 12) & 0xf;
+	if (blend == 0)
+	{
+		src = texture ? 4 : 1;
+		dst = texture ? 5 : 0;
+	}
+	auto factor = [a] (int code, int other) -> int
+	{
+		switch (code)
+		{
+			case 0: return 0;
+			case 1: return 256;
+			case 4: return (a == 0xff) ? 256 : a;
+			case 5: return 0xff - a;
+			default: return other;
+		}
+	};
+	fs = factor(src, 256);
+	fd = factor(dst, 0);
+}
+
 void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent, const cobra_polydata &extradata, int threadid)
 {
 	uint32_t *const fb = &m_backbuffer->pix(scanline);
@@ -751,6 +779,7 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 	[[maybe_unused]] float dga = extent.param[POLY_A].dpdx;
 
 	uint32_t zmode = extradata.zmode;
+	uint32_t blend = extradata.blend;
 
 	for (int x = extent.startx; x < extent.stopx; x++)
 	{
@@ -763,6 +792,15 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 			if (r > 255) r = 255;
 			if (g > 255) g = 255;
 			if (b > 255) b = 255;
+
+			int fs, fd;
+			blend_factors(blend, false, std::clamp((int)ga, 0, 255), fs, fd);
+			if ((fs != 256) || (fd != 0))
+			{
+				r = std::min<uint32_t>(((r * fs) >> 8) + ((((fb[x] >> 16) & 0xff) * fd) >> 8), 255);
+				g = std::min<uint32_t>(((g * fs) >> 8) + ((((fb[x] >> 8) & 0xff) * fd) >> 8), 255);
+				b = std::min<uint32_t>(((b * fs) >> 8) + (((fb[x] & 0xff) * fd) >> 8), 255);
+			}
 
 			r <<= 16;
 			g <<= 8;
@@ -902,15 +940,17 @@ void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &exten
 				int g = (texel.g() * goug) >> 8;
 				int b = (texel.b() * goub) >> 8;
 
-				if (a != 0xff)
+				int fs, fd;
+				blend_factors(extradata.blend, true, a, fs, fd);
+				if ((fs != 256) || (fd != 0))
 				{
 					int fb_r = (fb[x] >> 16) & 0xff;
 					int fb_g = (fb[x] >> 8) & 0xff;
 					int fb_b = fb[x] & 0xff;
 
-					r = ((r * a) >> 8) + ((fb_r * (0xff-a)) >> 8);
-					g = ((g * a) >> 8) + ((fb_g * (0xff-a)) >> 8);
-					b = ((b * a) >> 8) + ((fb_b * (0xff-a)) >> 8);
+					r = ((r * fs) >> 8) + ((fb_r * fd) >> 8);
+					g = ((g * fs) >> 8) + ((fb_g * fd) >> 8);
+					b = ((b * fs) >> 8) + ((fb_b * fd) >> 8);
 				}
 
 				if (r > 255) r = 255;
@@ -2467,6 +2507,7 @@ void cobra_renderer::gfx_fifo_exec()
 
 				extra.alpha_test = m_gfx_gram[0x40198/4] & 0x80000000;
 				extra.zmode = (m_gfx_gram[0x80020/4] >> 17) & 0x7;
+				extra.blend = m_gfx_gram[0x80050/4];
 				extra.tex_format = m_gfx_gram[(0x2910 + (texture << 7)) / 4];
 				extra.tex_address = (m_gfx_gram[(0x2914 + (texture << 7)) / 4] >> 12) & 0xfffff;
 
@@ -2478,6 +2519,13 @@ void cobra_renderer::gfx_fifo_exec()
 					p.texture = (w2 & 0x00200000) != 0;
 					p.alpha_test = extra.alpha_test != 0;
 					p.zmode = extra.zmode;
+					p.blend_src = (extra.blend >> 20) & 0xf;
+					p.blend_dst = (extra.blend >> 12) & 0xf;
+					if (extra.blend == 0)
+					{
+						p.blend_src = p.texture ? 4 : 1;
+						p.blend_dst = p.texture ? 5 : 0;
+					}
 					p.tex_format = (extra.tex_format >> 2) & 0x7;
 					p.tex_address = extra.tex_address;
 					p.tex_width = 1 << ((extra.tex_format >> 28) & 0xf);
