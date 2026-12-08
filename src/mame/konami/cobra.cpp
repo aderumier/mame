@@ -418,7 +418,7 @@ public:
 	void gfx_write_reg(uint64_t data);
 
 	void display(bitmap_rgb32 *bitmap, const rectangle &cliprect);
-	inline rgb_t texture_fetch(uint32_t *texture, int u, int v, int width, int format);
+	inline rgb_t texture_fetch(uint32_t address, int u, int v, int width, int height, int format);
 
 private:
 	cobra_state &m_cobra;
@@ -764,9 +764,12 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 	}
 }
 
-rgb_t cobra_renderer::texture_fetch(uint32_t *texture, int u, int v, int width, int format)
+rgb_t cobra_renderer::texture_fetch(uint32_t address, int u, int v, int width, int height, int format)
 {
-	uint32_t texel = texture[((v * width) + u) / 2];
+	// the texture repeats (Racing Jam DX's roads and walls)
+	u &= width - 1;
+	v &= height - 1;
+	uint32_t texel = m_texture_ram[(address + (((v * width) + u) / 2)) & 0xfffff];
 
 	if (u & 1)
 	{
@@ -847,25 +850,25 @@ void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &exten
 
 #if !ENABLE_BILINEAR
 
-			iu = (int)((u * oow) * texture_width) & 0x7ff;
-			iv = (int)((v * oow) * texture_height) & 0x7ff;
+			iu = (int)floorf((u * oow) * texture_width);
+			iv = (int)floorf((v * oow) * texture_height);
 
-			rgb_t texel = texture_fetch(&m_texture_ram[tex_address], iu, iv, texture_width, tex_format);
+			rgb_t texel = texture_fetch(tex_address, iu, iv, texture_width, texture_height, tex_format);
 
 #else
 
 			float tex_u = (u * oow) * texture_width;
 			float tex_v = (v * oow) * texture_height;
-			iu = (int)(tex_u) & 0x7ff;
-			iv = (int)(tex_v) & 0x7ff;
+			iu = (int)floorf(tex_u);
+			iv = (int)floorf(tex_v);
 
 			float lerp_u = tex_u - (float)(iu);
 			float lerp_v = tex_v - (float)(iv);
 
-			rgb_t texel00 = texture_fetch(&m_texture_ram[tex_address], iu, iv, texture_width, tex_format);
-			rgb_t texel01 = texture_fetch(&m_texture_ram[tex_address], iu+1, iv, texture_width, tex_format);
-			rgb_t texel10 = texture_fetch(&m_texture_ram[tex_address], iu, iv+1, texture_width, tex_format);
-			rgb_t texel11 = texture_fetch(&m_texture_ram[tex_address], iu+1, iv+1, texture_width, tex_format);
+			rgb_t texel00 = texture_fetch(tex_address, iu, iv, texture_width, texture_height, tex_format);
+			rgb_t texel01 = texture_fetch(tex_address, iu+1, iv, texture_width, texture_height, tex_format);
+			rgb_t texel10 = texture_fetch(tex_address, iu, iv+1, texture_width, texture_height, tex_format);
+			rgb_t texel11 = texture_fetch(tex_address, iu+1, iv+1, texture_width, texture_height, tex_format);
 
 			rgb_t texel = rgbaint_t::bilinear_filter(texel00, texel01, texel10, texel11, (int)(lerp_u * 255), (int)(lerp_v * 255));
 
