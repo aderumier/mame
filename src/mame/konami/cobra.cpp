@@ -577,6 +577,7 @@ public:
 	uint32_t sub_mainbd_r(offs_t offset, uint32_t mem_mask = ~0);
 	void sub_mainbd_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	uint32_t sub_psac2_r();
+	uint16_t sub_lan_r(offs_t offset);
 	void sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	void sub_psac_palette_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	void sub_sound_dma_w(offs_t offset, uint32_t data);
@@ -1822,6 +1823,16 @@ uint32_t cobra_state::sub_psac2_r()
 	return r;
 }
 
+uint16_t cobra_state::sub_lan_r(offs_t offset)
+{
+	// the LAN controller (unemulated): the 2-bit status of each node, four
+	// nodes in the high byte of 0x0c and 0x0e, reads 1 (no node); 0 would
+	// be a packet received from it
+	if ((offset == 0x0c / 2) || (offset == 0x0e / 2))
+		return 0x5500;
+	return 0;
+}
+
 void cobra_state::sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
 	// Racing Jam DX: the steering wheel motor, bits 0-3 the torque, bit 4
@@ -1880,7 +1891,7 @@ void cobra_state::cobra_sub_map(address_map &map)
 	map(0x78210000, 0x78217fff).ram().w(FUNC(cobra_state::sub_psac_palette_w)).share("paletteram");                      // PSAC palette RAM
 	map(0x78220000, 0x7823ffff).rw(m_k001604, FUNC(k001604_device::tile_r), FUNC(k001604_device::tile_w));            // PSAC tile RAM
 	map(0x78240000, 0x7827ffff).rw(m_k001604, FUNC(k001604_device::char_r), FUNC(k001604_device::char_w));            // PSAC character RAM
-	map(0x78280000, 0x7828000f).noprw();                                           // ???
+	map(0x78280000, 0x782800ff).r(FUNC(cobra_state::sub_lan_r)).nopw();           // LAN controller
 	map(0x78300000, 0x7830000f).rw(FUNC(cobra_state::sub_psac2_r), FUNC(cobra_state::sub_psac2_w));           // PSAC
 	map(0x7e000000, 0x7e000003).rw(FUNC(cobra_state::sub_unk7e_r), FUNC(cobra_state::sub_debug_w));
 	map(0x7e040000, 0x7e041fff).rw("m48t58", FUNC(timekeeper_device::read), FUNC(timekeeper_device::write));    /* M48T58Y RTC/NVRAM */
