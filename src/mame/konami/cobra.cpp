@@ -646,10 +646,12 @@ public:
 	{
 		MAIN_INT_M2S = 0x01,
 		MAIN_INT_S2M = 0x02,
-		MAIN_INT_VBLANK = 0x04
+		MAIN_INT_VBLANK = 0x04,
+		MAIN_INT_FRAME = 0x08
 	};
 
 	uint8_t m_m2s_int_enable = 0;
+	uint8_t m_frame_int_enable = 0;
 	uint8_t m_s2m_int_enable = 0;
 	uint8_t m_vblank_enable = 0;
 
@@ -704,7 +706,6 @@ public:
 	int m_gfx_fifo_cache_addr = 0;
 	int m_gfx_fifo_loopback = 0;
 	int m_gfx_unknown_v1 = 0;
-	int m_gfx_status_byte = 0;
 
 	bool m_has_psac = false;
 
@@ -1422,13 +1423,15 @@ uint64_t cobra_state::main_fifo_r(offs_t offset, uint64_t mem_mask)
 		//
 		// 7 6 5 4 3 2 1 0
 		//----------------
-		//               x   Unknown, must be 0 for coins to be updated
+		//               x   Frame interrupt active (enabled and
+		//                   acknowledged by 0xffff0007 bit 7)
 		//             x     S2M FIFO interrupt active
 		//           x       Graphics board/FIFO busy flag
 		//         x         M2S FIFO interrupt active
 
 		int value = 0;
 
+		value |= (m_main_int_active & MAIN_INT_FRAME) ? 0x00 : 0x01;
 		value |= (m_main_int_active & MAIN_INT_S2M) ? 0x00 : 0x02;
 		value |= (m_main_int_active & MAIN_INT_M2S) ? 0x00 : 0x08;
 		value |= (m_gfx_unk_flag & 0x80) ? 0x00 : 0x04;
@@ -1529,24 +1532,35 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 	}
 	if (ACCESSING_BITS_8_15)
 	{
-		// Register 0xffff0007:
-		// ???
-
-		printf("main_fifo_w: 0xffff0006: %02X\n", (uint8_t)(data >> 8));
-	}
-	if (ACCESSING_BITS_0_7)
-	{
-		// Register 0xffff0007:
+		// Register 0xffff0006:
 		// Interrupt enable for M2SFIFO
 		//
 		// 7 6 5 4 3 2 1 0
 		//----------------
 		// x                    ?
 
-		m_m2s_int_enable = (uint8_t)(data);
+		m_m2s_int_enable = (uint8_t)(data >> 8);
 
 		if ((m_m2s_int_enable & 0x80) == 0)
 			m_main_int_active &= ~MAIN_INT_M2S;
+		update_main_irq();
+	}
+	if (ACCESSING_BITS_0_7)
+	{
+		// Register 0xffff0007:
+		// Interrupt enable for the frame interrupt, acknowledged by
+		// clearing it (it was the M2S FIFO's: Racing Jam DX disables
+		// that in 0xffff0006, its M2S interrupts went unacknowledged
+		// between frames, an interrupt storm slowing its menus)
+		//
+		// 7 6 5 4 3 2 1 0
+		//----------------
+		// x                    ?
+
+		m_frame_int_enable = (uint8_t)(data);
+
+		if ((m_frame_int_enable & 0x80) == 0)
+			m_main_int_active &= ~MAIN_INT_FRAME;
 		update_main_irq();
 	}
 
@@ -3031,11 +3045,14 @@ uint64_t cobra_state::gfx_unk1_r(offs_t offset, uint64_t mem_mask)
 
 		v |= 0x78;
 
-		// the low 2 bits are vblank flags
+		// the low 2 bits: 1 outside vblank (the frames are swapped after
+		// the GFX CPU sees vblank start; toggled at each read, Racing Jam
+		// DX drew and swapped faster than the screen: its attract mode and
+		// race catching up after slow frames)
 		// bit 3 (0x8) may be graphics engine idle flag
 
-		v |= m_gfx_status_byte;
-		m_gfx_status_byte ^= 1;
+		if (!m_screen->vblank())
+			v |= 0x03;
 
 		r |= v << 56;
 	}
@@ -3168,6 +3185,15 @@ void cobra_state::gfx_debug_state_w(offs_t offset, uint64_t data, uint64_t mem_m
 	if (ACCESSING_BITS_40_47)
 	{
 		m_gfx_unk_flag = (uint8_t)(data >> 40);
+
+		// set when the GFX CPU waits for the main CPU to start its next
+		// frame: an interrupt (Racing Jam DX's main CPU, noticing it at
+		// the next vblank only, drew its race start at 30 fps)
+		if ((m_gfx_unk_flag & 0x80) && (m_vblank_enable & 0x80))
+		{
+			m_main_int_active |= MAIN_INT_VBLANK;
+			update_main_irq();
+		}
 	}
 
 	if (ACCESSING_BITS_56_63)
@@ -3324,17 +3350,23 @@ INTERRUPT_GEN_MEMBER(cobra_state::cobra_vblank)
 	if (m_vblank_enable & 0x80)
 	{
 		m_main_int_active |= MAIN_INT_VBLANK;
-		update_main_irq();
 		m_gfx_unk_flag = 0x80;
 	}
+	// the frame interrupt, the games' frame clock (Racing Jam DX
+	// timestamps it to time its frames, and reads its coins): it read
+	// as always active, every interrupt (the FIFOs' while loading) was a
+	// frame, the attract mode ran up to 8 times too fast after the boot
+	if (m_frame_int_enable & 0x80)
+		m_main_int_active |= MAIN_INT_FRAME;
+	update_main_irq();
 }
 
-// the main board's IRQ0 is the OR of its enabled sources: vblank, until
-// acknowledged by clearing its enable, and the sub-to-main and
-// main-to-sub FIFOs
+// the main board's IRQ0 is the OR of its enabled sources: vblank and the
+// frame interrupt, until acknowledged by clearing their enables, and the
+// sub-to-main and main-to-sub FIFOs
 void cobra_state::update_main_irq()
 {
-	bool const irq = (m_main_int_active & MAIN_INT_VBLANK) ||
+	bool const irq = (m_main_int_active & (MAIN_INT_VBLANK | MAIN_INT_FRAME)) ||
 			((m_main_int_active & MAIN_INT_S2M) && (m_s2m_int_enable & 0x80)) ||
 			((m_main_int_active & MAIN_INT_M2S) && (m_m2s_int_enable & 0x80));
 	if (irq != m_main_irq)
