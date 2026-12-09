@@ -33,17 +33,18 @@ public:
 
 	template <typename... T> void set_input_callback(T &&... args) { m_input_cb.set(std::forward<T>(args)...); }
 
-	void set_gti_club_hack(bool hack) { m_gticlub_hack = hack; }
-
 	int do_read();
 	int sars_read();
 	void di_write(int state);
 	void clk_write(int state);
+	void cs_write(int state);
 
 protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+
+	TIMER_CALLBACK_MEMBER(conversion_done);
 
 private:
 	// internal state
@@ -54,8 +55,9 @@ private:
 	int m_data_out;
 	int m_adc_data;
 	int m_sars;
+	int m_cs;
+	emu_timer *m_conversion_timer;
 
-	bool m_gticlub_hack;
 	input_delegate m_input_cb;
 };
 

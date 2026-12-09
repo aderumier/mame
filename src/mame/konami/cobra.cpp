@@ -324,6 +324,7 @@
 #include "bus/ata/ataintf.h"
 #include "bus/ata/hdd.h"
 #include "cpu/powerpc/ppc.h"
+#include "machine/adc1038.h"
 #include "machine/mpc105.h"
 #include "machine/timekpr.h"
 #include "sound/dmadac.h"
@@ -552,11 +553,11 @@ public:
 		m_host(*this, "pci:00.0"),
 		m_jvs_host(*this, "jvs_host"),
 		m_dmadac(*this, "dac%u", 1U),
-		m_generic_paletteram_32(*this, "paletteram"),
 		m_main_ram(*this, "main_ram", 0x800000, ENDIANNESS_BIG), // TODO: Verify the physical RAM size.
 		m_sub_ram(*this, "sub_ram"),
 		m_gfx_ram0(*this, "gfx_main_ram_0"),
 		m_gfx_ram1(*this, "gfx_main_ram_1"),
+		m_adc(*this, "adc1038"),
 		m_analog(*this, "ANALOG%u", 0U),
 		m_lan_in(*this, "LAN"),
 		m_sub_in(*this, "SUB_IN"),
@@ -576,11 +577,11 @@ public:
 	required_device<mpc105_host_device> m_host;
 	required_device<konppc_jvs_host_device> m_jvs_host;
 	required_device_array<dmadac_sound_device, 2> m_dmadac;
-	required_shared_ptr<uint32_t> m_generic_paletteram_32;
 	memory_share_creator<uint64_t> m_main_ram;
 	required_shared_ptr<uint32_t> m_sub_ram;
 	required_shared_ptr<uint64_t> m_gfx_ram0;
 	required_shared_ptr<uint64_t> m_gfx_ram1;
+	required_device<adc1038_device> m_adc;
 	optional_ioport_array<5> m_analog;
 	optional_ioport m_lan_in;
 	optional_ioport m_sub_in;
@@ -605,7 +606,6 @@ public:
 	uint32_t sub_psac2_r();
 	uint16_t sub_lan_r(offs_t offset);
 	void sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
-	void sub_psac_palette_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	void sub_sound_dma_w(offs_t offset, uint32_t data);
 
 	void gfx_fifo0_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
@@ -683,17 +683,10 @@ public:
 	uint32_t m_sub_interrupt = 0;
 	bool m_racjamdx_patch_sub = false;
 
-	// ADC1038 on the sub board (Racing Jam DX: steering, pedals), wired to
-	// the configuration register: DI and CLK written, DO and SARS read
-	int m_adc_clk = 0;
-	int m_adc_di = 0;
-	int m_adc_cycle = 0;
-	int m_adc_adr = 0;
-	uint32_t m_adc_data = 0;
-	bool m_adc_sars = false;
+	// ADC1038 on the sub board (Racing Jam DX: steering, pedals)
 	uint8_t m_wheel_motor = 0;
 	bool m_wheel_test_done = false;
-	uint8_t adc_status();
+	int adc_input(int input);
 
 	uint8_t m_gfx_unk_flag = 0;
 	uint32_t m_gfx_re_command_word1 = 0;
@@ -1882,7 +1875,7 @@ uint32_t cobra_state::sub_config_r(offs_t offset, uint32_t mem_mask)
 	{
 		// bit 7: IDE, bit 5: vblank (acknowledged by the read), bit 1: ADC
 		// busy (SARS), bit 0: ADC data out
-		r |= (m_sub_interrupt & ~0x03) | adc_status();
+		r |= (m_sub_interrupt & ~0x03) | m_adc->do_read() | (m_adc->sars_read() << 1);
 		if (!machine().side_effects_disabled() && !(m_sub_interrupt & 0x20))
 		{
 			m_sub_interrupt |= 0x20;
@@ -1897,49 +1890,27 @@ void cobra_state::sub_config_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
 	if (ACCESSING_BITS_8_15)
 	{
-		// ADC1038: bit 7 DI, bit 2 CLK; the channel address (MSB first) on the
-		// first three rising edges, the result shifted out on the falling ones
-		int const clk = BIT(data, 8 + 2);
-		m_adc_di = BIT(data, 8 + 7);
-		if (clk && !m_adc_clk)
-		{
-			if (m_adc_cycle < 3)
-				m_adc_adr = (m_adc_adr << 1) | m_adc_di;
-			m_adc_cycle++;
-		}
-		else if (!clk && m_adc_clk)
-			m_adc_data <<= 1;
-		m_adc_clk = clk;
+		// ADC1038: bit 7 DI, bit 2 CLK
+		m_adc->di_write(BIT(data, 8 + 7));
+		m_adc->clk_write(BIT(data, 8 + 2));
 	}
 }
 
-uint8_t cobra_state::adc_status()
+int cobra_state::adc_input(int input)
 {
-	uint8_t const r = ((m_adc_data >> 9) & 1) | (m_adc_sars ? 0x02 : 0x00);
-	if (machine().side_effects_disabled())
-		return r;
-
-	// a frame of 9 clocks is complete: the channel it addressed is
-	// converted, busy for one read, and shifted out in the next frame
-	m_adc_sars = false;
-	if ((m_adc_cycle >= 9) && !m_adc_clk)
+	if ((input >= 5) || !m_analog[input].found())
+		return 0;
+	int value = m_analog[input]->read() & 0x3ff;
+	if ((input == 0) && !m_wheel_test_done && (std::abs(value - 0x200) < 0x20))
 	{
-		int const channel = m_adc_adr & 7;
-		m_adc_data = (channel < 5 && m_analog[channel].found()) ? (m_analog[channel]->read() & 0x3ff) : 0;
-		if (channel == 0 && m_analog[0].found() && !m_wheel_test_done && (std::abs(int(m_adc_data) - 0x200) < 0x20))
-		{
-			// nobody holds the wheel: the motor turns it (the game checks at
-			// startup that it moves left then right); not after that test:
-			// in the race the player holds it, and the self-centring and
-			// vibration the game drives made the steering oscillate
-			int const torque = (m_wheel_motor & 0x0f) * 0x22;
-			m_adc_data = std::clamp<int>(m_adc_data + ((m_wheel_motor & 0x10) ? torque : -torque), 0, 0x3ff);
-		}
-		m_adc_cycle = 0;
-		m_adc_adr = 0;
-		m_adc_sars = true;
+		// nobody holds the wheel: the motor turns it (the game checks at
+		// startup that it moves left then right); not after that test:
+		// in the race the player holds it, and the self-centring and
+		// vibration the game drives made the steering oscillate
+		int const torque = (m_wheel_motor & 0x0f) * 0x22;
+		value = std::clamp<int>(value + ((m_wheel_motor & 0x10) ? torque : -torque), 0, 0x3ff);
 	}
-	return r;
+	return value;
 }
 
 uint32_t cobra_state::sub_comram_r(offs_t offset)
@@ -1954,14 +1925,6 @@ void cobra_state::sub_comram_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 	int page = m_comram_page ^ 1;
 
 	COMBINE_DATA(m_comram[page].get() + offset);
-}
-
-void cobra_state::sub_psac_palette_w(offs_t offset, uint32_t data, uint32_t mem_mask)
-{
-	// 24-bit colours: RRGGBB in the top three bytes
-	COMBINE_DATA(&m_generic_paletteram_32[offset]);
-	data = m_generic_paletteram_32[offset];
-	m_palette->set_pen_color(offset, uint8_t(data >> 24), uint8_t(data >> 16), uint8_t(data >> 8));
 }
 
 uint32_t cobra_state::sub_psac2_r()
@@ -2046,7 +2009,7 @@ void cobra_state::cobra_sub_map(address_map &map)
 	map(0x78080000, 0x7808000f).rw(m_ata, FUNC(ata_interface_device::cs0_swap_r), FUNC(ata_interface_device::cs0_swap_w));
 	map(0x780c0010, 0x780c001f).rw(m_ata, FUNC(ata_interface_device::cs1_swap_r), FUNC(ata_interface_device::cs1_swap_w));
 	map(0x78200000, 0x782000ff).rw(m_k001604, FUNC(k001604_device::reg_r), FUNC(k001604_device::reg_w));              // PSAC registers
-	map(0x78210000, 0x78217fff).ram().w(FUNC(cobra_state::sub_psac_palette_w)).share("paletteram");                      // PSAC palette RAM
+	map(0x78210000, 0x78217fff).ram().w(m_palette, FUNC(palette_device::write32)).share("palette");    // PSAC palette RAM, RRGGBBxx
 	map(0x78220000, 0x7823ffff).rw(m_k001604, FUNC(k001604_device::tile_r), FUNC(k001604_device::tile_w));            // PSAC tile RAM
 	map(0x78240000, 0x7827ffff).rw(m_k001604, FUNC(k001604_device::char_r), FUNC(k001604_device::char_w));            // PSAC character RAM
 	map(0x78280000, 0x782800ff).r(FUNC(cobra_state::sub_lan_r)).nopw();           // LAN controller
@@ -3467,7 +3430,7 @@ void cobra_state::cobra(machine_config &config)
 	m_screen->set_size(1024, 1024);
 	m_screen->set_visarea(40, 511+40, 31, 399+31);
 	m_screen->set_screen_update(FUNC(cobra_state::screen_update_cobra));
-	PALETTE(config, m_palette).set_entries(65536);
+	PALETTE(config, m_palette).set_format(palette_device::RGBx_888, 65536);
 
 	SPEAKER(config, "speaker", 2).front();
 
@@ -3481,6 +3444,9 @@ void cobra_state::cobra(machine_config &config)
 	DMADAC(config, m_dmadac[1]).add_route(ALL_OUTPUTS, "speaker", 1.0, 1);
 
 	M48T58(config, "m48t58");
+
+	ADC1038(config, m_adc, 3'000'000);     // conversion clock unverified
+	m_adc->set_input_callback(FUNC(cobra_state::adc_input));
 
 	K001604(config, m_k001604);     // on the LAN board in Racing Jam DX
 	m_k001604->set_palette(m_palette);
