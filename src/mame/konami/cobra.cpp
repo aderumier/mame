@@ -2529,7 +2529,12 @@ void cobra_renderer::gfx_fifo_exec()
 				}
 
 
-				cobra_polydata &extra = object_data().next();
+				// -hires3d on the GPU: the triangles are drawn only there (the
+				// software frame buffer isn't shown; the game reads it back
+				// only in its boot test, of pixels written directly)
+				bool const gpu_only = m_cobra.m_vk && (((w1 >> 24) & 0xf) == 0x0);
+				cobra_polydata gpu_extra;
+				cobra_polydata &extra = gpu_only ? gpu_extra : object_data().next();
 
 				int texture = (m_gfx_gram[0x400f4/4] >> 29);
 
@@ -2545,7 +2550,7 @@ void cobra_renderer::gfx_fifo_exec()
 
 
 				// -hires3d: the triangles also drawn on the GPU
-				if (m_cobra.m_vk && (((w1 >> 24) & 0xf) == 0x0))
+				if (gpu_only)
 				{
 					cobra_vk::poly p{};
 					p.texture = (w2 & 0x00200000) != 0;
@@ -2580,6 +2585,8 @@ void cobra_renderer::gfx_fifo_exec()
 				{
 					case 0x0:           // triangles
 					{
+						if (gpu_only)
+							break;
 						if (w2 & 0x00200000)
 						{
 							render_delegate rd = render_delegate(&cobra_renderer::render_texture_scan, this);
@@ -3601,6 +3608,12 @@ void cobra_state::init_bujutsu()
 void cobra_state::init_racjamdx()
 {
 	init_cobra();
+
+	// the main CPU waits for the GFX CPU to free a command buffer by polling
+	// it with a delay loop (fmul, frsp, bdnz 1000 times) in between: most of
+	// its time in the race; each pass of the loop takes 15 cycles instead of
+	// 3, the loop runs a fifth as often for the same emulated time
+	m_maincpu->ppcdrc_add_hotspot(0x00004b84, 0xfc210032, 12);
 
 	m_racjamdx_patch_sub = true;
 
