@@ -57,7 +57,7 @@ u32 const s_compose_frag[] = {
 
 constexpr VkFormat COLOR_FORMAT = VK_FORMAT_B8G8R8A8_UNORM;
 constexpr VkFormat DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
-constexpr float FAR_DEPTH = 10000000.0f / 16777216.0f;   // the cleared Z, scaled like the vertices
+constexpr float FAR_DEPTH = 0.0f;   // the cleared depth: 1/Z, infinitely far
 constexpr u32 TEXTURE_BYTES = TEXTURE_WORDS * 4;
 constexpr u32 TEXTURE_PAGE = 0x4000;                    // texture RAM uploaded in pages
 constexpr u32 TEXTURE_PAGES = TEXTURE_BYTES / TEXTURE_PAGE;
@@ -71,7 +71,7 @@ struct command
 {
 	command_type type;
 	u8 page;
-	u8 variant;         // triangles: zmode 7 | alpha test << 1
+	u8 variant;         // triangles: zmode 7 | alpha test << 1 | no depth write << 2
 	u32 first;          // first vertex or span
 	u32 count;
 };
@@ -115,7 +115,7 @@ struct cobra_vk::impl : vk3d_context
 	VkPipelineLayout layout = VK_NULL_HANDLE;
 	VkDescriptorPool pool = VK_NULL_HANDLE;
 	VkDescriptorSet set = VK_NULL_HANDLE;
-	VkPipeline tri_pipelines[4]{};  // zmode 7 | alpha test << 1
+	VkPipeline tri_pipelines[8]{};  // zmode 7 | alpha test << 1 | no depth write << 2
 	VkPipeline span_pipeline = VK_NULL_HANDLE;
 
 	// composing the screen into the display image
@@ -180,7 +180,7 @@ struct cobra_vk::impl : vk3d_context
 
 	bool init(std::string &error);
 	bool init_compose(std::string &error);
-	VkPipeline make_pipeline(VkShaderModule vertex, VkShaderModule fragment, bool triangles, int zmode);
+	VkPipeline make_pipeline(VkShaderModule vertex, VkShaderModule fragment, bool triangles, int zmode, bool depth_write);
 	bool create_targets();
 	void wait_slot(slot &target);
 	void wait_all();
@@ -373,13 +373,13 @@ bool cobra_vk::impl::init(std::string &error)
 		error = "shader rejected";
 		return false;
 	}
-	for (int variant = 0; variant < 4; variant++)
-		if (!(tri_pipelines[variant] = make_pipeline(tri_vert, (variant & 2) ? tri_at_frag : tri_frag, true, (variant & 1) ? 7 : 3)))
+	for (int variant = 0; variant < 8; variant++)
+		if (!(tri_pipelines[variant] = make_pipeline(tri_vert, (variant & 2) ? tri_at_frag : tri_frag, true, (variant & 1) ? 7 : 3, !(variant & 5))))
 		{
 			error = "pipeline creation failed";
 			return false;
 		}
-	span_pipeline = make_pipeline(span_vert, span_frag, false, 7);
+	span_pipeline = make_pipeline(span_vert, span_frag, false, 7, false);
 	if (!span_pipeline)
 	{
 		error = "pipeline creation failed";
@@ -557,7 +557,7 @@ bool cobra_vk::impl::init_compose(std::string &error)
 }
 
 
-VkPipeline cobra_vk::impl::make_pipeline(VkShaderModule vertex, VkShaderModule fragment, bool triangles, int zmode)
+VkPipeline cobra_vk::impl::make_pipeline(VkShaderModule vertex, VkShaderModule fragment, bool triangles, int zmode, bool depth_write)
 {
 	VkPipelineShaderStageCreateInfo stages[2]{};
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -582,12 +582,13 @@ VkPipeline cobra_vk::impl::make_pipeline(VkShaderModule vertex, VkShaderModule f
 	VkPipelineMultisampleStateCreateInfo multisample{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-	// triangles: Z <= stored Z and written, or zmode 7: always, the depth
-	// left alone; pixel writes leave the depth alone
+	// triangles: 1/Z >= stored 1/Z (nearer or equal), written unless the
+	// depth mask is 0, or zmode 7: always, the depth left alone; pixel
+	// writes leave the depth alone
 	VkPipelineDepthStencilStateCreateInfo depth_state{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	depth_state.depthTestEnable = VK_TRUE;
-	depth_state.depthWriteEnable = (triangles && (zmode != 7)) ? VK_TRUE : VK_FALSE;
-	depth_state.depthCompareOp = (zmode == 7) ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS_OR_EQUAL;
+	depth_state.depthWriteEnable = (triangles && depth_write) ? VK_TRUE : VK_FALSE;
+	depth_state.depthCompareOp = (zmode == 7) ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_GREATER_OR_EQUAL;
 
 	// triangles: colour = output 0 + output 1 * destination
 	VkPipelineColorBlendAttachmentState blend{};
@@ -1079,7 +1080,7 @@ void cobra_vk::triangle(poly const &p, vertex const *v)
 	command cmd{};
 	cmd.type = CMD_TRIANGLES;
 	cmd.page = u8(s.back_page);
-	cmd.variant = ((p.zmode == 7) ? 1 : 0) | ((p.texture && p.alpha_test) ? 2 : 0);
+	cmd.variant = ((p.zmode == 7) ? 1 : 0) | ((p.texture && p.alpha_test) ? 2 : 0) | (p.depth_write ? 0 : 4);
 	cmd.first = first;
 	cmd.count = 3;
 	s.triangles++;

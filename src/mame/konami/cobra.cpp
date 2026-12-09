@@ -368,6 +368,7 @@ struct cobra_polydata
 {
 	uint32_t alpha_test;
 	uint32_t zmode;
+	bool depth_write;
 	uint32_t blend;
 	uint32_t tex_format;
 	uint32_t tex_address;
@@ -689,6 +690,7 @@ public:
 	uint32_t m_adc_data = 0;
 	bool m_adc_sars = false;
 	uint8_t m_wheel_motor = 0;
+	bool m_wheel_test_done = false;
 	uint8_t adc_status();
 
 	uint8_t m_gfx_unk_flag = 0;
@@ -729,12 +731,15 @@ public:
 	void rf5c400_map(address_map &map) ATTR_COLD;
 };
 
-// the depth compare: zmode 7 always passes and leaves the depth buffer
-// alone (the 2D drawn over the 3D, Racing Jam DX's car select background);
-// the others (1, 2 and 3 seen) as less or equal
+// the depth compare: the depth buffer holds 1/Z (it interpolates
+// linearly across the screen, Z doesn't: the large road and sky polygons
+// of Racing Jam DX's circuits went in front of the near road), nearer is
+// larger; zmode 7 always passes and leaves the depth buffer alone (the 2D
+// drawn over the 3D, Racing Jam DX's car select background); the others
+// (1, 2 and 3 seen) as nearer or equal
 static inline bool depth_test(uint32_t zmode, float z, float stored)
 {
-	return (zmode == 7) || (z <= stored);
+	return (zmode == 7) || (z >= stored);
 }
 
 // the blend mode: source and destination factors in bits 20-23 and 12-15
@@ -782,6 +787,7 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 	[[maybe_unused]] float dga = extent.param[POLY_A].dpdx;
 
 	uint32_t zmode = extradata.zmode;
+	bool const depth_write = extradata.depth_write;
 	uint32_t blend = extradata.blend;
 
 	for (int x = extent.startx; x < extent.stopx; x++)
@@ -809,7 +815,7 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 			g <<= 8;
 
 			fb[x] = 0xff000000 | r | g | b;
-			if (zmode != 7)
+			if (depth_write)
 				zb[x] = z;
 		}
 
@@ -890,6 +896,7 @@ void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &exten
 
 	uint32_t alpha_test = extradata.alpha_test;
 	uint32_t zmode = extradata.zmode;
+	bool const depth_write = extradata.depth_write;
 	uint32_t tex_format = (extradata.tex_format >> 2) & 0x7;
 
 	for (int x = extent.startx; x < extent.stopx; x++)
@@ -964,7 +971,7 @@ void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &exten
 				g <<= 8;
 
 				fb[x] = 0xff000000 | r | g | b;
-				if (zmode != 7)
+				if (depth_write)
 					zb[x] = z;
 			}
 		}
@@ -1905,10 +1912,12 @@ uint8_t cobra_state::adc_status()
 	{
 		int const channel = m_adc_adr & 7;
 		m_adc_data = (channel < 5 && m_analog[channel].found()) ? (m_analog[channel]->read() & 0x3ff) : 0;
-		if (channel == 0 && m_analog[0].found() && (std::abs(int(m_adc_data) - 0x200) < 0x20))
+		if (channel == 0 && m_analog[0].found() && !m_wheel_test_done && (std::abs(int(m_adc_data) - 0x200) < 0x20))
 		{
 			// nobody holds the wheel: the motor turns it (the game checks at
-			// startup that it moves left then right)
+			// startup that it moves left then right); not after that test:
+			// in the race the player holds it, and the self-centring and
+			// vibration the game drives made the steering oscillate
 			int const torque = (m_wheel_motor & 0x0f) * 0x22;
 			m_adc_data = std::clamp<int>(m_adc_data + ((m_wheel_motor & 0x10) ? torque : -torque), 0, 0x3ff);
 		}
@@ -1966,7 +1975,14 @@ void cobra_state::sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 	// Racing Jam DX: the steering wheel motor, bits 0-3 the torque, bit 4
 	// the direction (to the right)
 	if ((offset == 0) && ACCESSING_BITS_24_31)
-		m_wheel_motor = data >> 24;
+	{
+		uint8_t const motor = data >> 24;
+
+		// the startup test ends with full torque to the right, then off
+		if ((m_wheel_motor == 0x1d) && (motor == 0x00))
+			m_wheel_test_done = true;
+		m_wheel_motor = motor;
+	}
 }
 
 void cobra_state::sub_sound_dma_w(offs_t offset, uint32_t data)
@@ -2081,7 +2097,7 @@ void cobra_renderer::gfx_init()
 	m_gfx_register = std::make_unique<uint64_t[]>(0x3000);
 	m_gfx_register_select = 0;
 
-	float zvalue = 10000000.0f;
+	float zvalue = 0.0f;   // 1/Z: infinitely far
 	m_zbuffer->fill(*(int*)&zvalue, m_framebuffer_size);
 }
 
@@ -2194,7 +2210,7 @@ void cobra_renderer::gfx_write_reg(uint64_t data)
 			copybitmap_trans(*m_framebuffer, *m_backbuffer, 0, 0, 0, 0, m_framebuffer_size, 0);
 			m_backbuffer->fill(0xff000000, m_framebuffer_size);
 
-			float zvalue = 10000000.0f;
+			float zvalue = 0.0f;   // 1/Z: infinitely far
 			m_zbuffer->fill(*(int*)&zvalue, m_framebuffer_size);
 			break;
 		}
@@ -2391,6 +2407,31 @@ void cobra_renderer::gfx_fifo_exec()
 				float vp_center_x   = u2f(m_gfx_gram[0x0009c/4]);
 				float vp_center_y   = u2f(m_gfx_gram[0x000ac/4]);
 
+				// a window (Racing Jam DX's rear view mirror and select screen
+				// views): the clipped [-1, 1] of the vertices maps to it; its
+				// top and bottom are those of the clip rectangle, its left
+				// side the rectangle's left (the right is the left - 1, no
+				// horizontal clip); the width isn't in any register found, so
+				// those of the windows seen, else 4:3
+				uint32_t const clip0 = m_gfx_gram[0x40160/4];
+				uint32_t const clip1 = m_gfx_gram[0x40164/4];
+				if ((vp_width == 0.0f) && (clip0 != 0))
+				{
+					int const x0 = util::sext(clip0 >> 16, 12);
+					int const y0 = clip0 & 0xfff;
+					int const y1 = clip1 & 0xfff;
+					float const half = (y1 - y0 + 1) * 0.5f;
+					float half_width = half * (4.0f / 3.0f);
+					if ((y0 == 16) && (y1 == 63))
+						half_width = 100.0f;    // the mirror, 148-347
+					else if ((y1 - y0) == 127)
+						half_width = (x0 == 8) ? 64.0f : 112.0f;   // the course map 8-135, the 224 wide views
+					vp_width = half_width;
+					vp_center_x = x0 + half_width;
+					vp_height = -half;
+					vp_center_y = y0 + half;
+				}
+
 				if (vp_width == 0.0f)
 				{
 					vp_width = 256.0f;
@@ -2446,7 +2487,7 @@ void cobra_renderer::gfx_fifo_exec()
 
 					vert[i].x = ((x / z) * vp_width) + vp_center_x;
 					vert[i].y = ((y / z) * vp_height) + vp_center_y;
-					vert[i].p[POLY_Z] = z;
+					vert[i].p[POLY_Z] = 1.0f / z;   // the depth: 1/Z
 					vert[i].p[POLY_W] = w;
 					vert[i].p[POLY_R] = r * 255.0f;
 					vert[i].p[POLY_G] = g * 255.0f;
@@ -2494,6 +2535,10 @@ void cobra_renderer::gfx_fifo_exec()
 
 				extra.alpha_test = m_gfx_gram[0x40198/4] & 0x80000000;
 				extra.zmode = (m_gfx_gram[0x80020/4] >> 17) & 0x7;
+				// the depth mask: 0 for the passes drawn over others without
+				// hiding what is drawn later (Racing Jam DX's car, drawn before
+				// the road, its edges and reflection), zmode 7 neither
+				extra.depth_write = (extra.zmode != 7) && ((m_gfx_gram[0x80120/4] & 0xffff) != 0);
 				extra.blend = m_gfx_gram[0x80050/4];
 				extra.tex_format = m_gfx_gram[(0x2910 + (texture << 7)) / 4];
 				extra.tex_address = (m_gfx_gram[(0x2914 + (texture << 7)) / 4] >> 12) & 0xfffff;
@@ -2506,6 +2551,7 @@ void cobra_renderer::gfx_fifo_exec()
 					p.texture = (w2 & 0x00200000) != 0;
 					p.alpha_test = extra.alpha_test != 0;
 					p.zmode = extra.zmode;
+					p.depth_write = extra.depth_write;
 					p.blend_src = (extra.blend >> 20) & 0xf;
 					p.blend_dst = (extra.blend >> 12) & 0xf;
 					if (extra.blend == 0)
@@ -3181,7 +3227,7 @@ INPUT_PORTS_START( racjamdx )
 	PORT_BIT( 0xff, IP_ACTIVE_LOW, IPT_UNKNOWN )
 
 	PORT_START("ANALOG0")
-	PORT_BIT( 0x3ff, 0x200, IPT_PADDLE ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Steering Wheel")
+	PORT_BIT( 0x3ff, 0x200, IPT_PADDLE ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(16) PORT_CENTERDELTA(16) PORT_NAME("Steering Wheel")
 
 	PORT_START("ANALOG1")
 	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Gas Pedal")
@@ -3326,6 +3372,9 @@ void cobra_state::machine_start()
 void cobra_state::machine_reset()
 {
 	m_sub_interrupt = 0xff;
+
+	// the game tests the wheel motor again
+	m_wheel_test_done = false;
 
 	// a reset abandons any mailbox handshake in progress
 	m_mailbox_posted = false;

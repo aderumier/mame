@@ -2,7 +2,7 @@
 // copyright-holders:SPiRiT
 // Cobra triangles: vertices read from the batch data; the parameters are
 // interpolated linearly across the screen like poly_manager does; the depth
-// is Z scaled by 2^-24 (exact in floating point), clamped by the GPU
+// is 1/Z (nearer is larger), clamped by the GPU
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
@@ -31,5 +31,5 @@ void main()
 	rgba = vec4(F(v + 6u), F(v + 7u), F(v + 8u), F(v + 9u));
 	uint record = data[v + 10u];
 	info = uvec4(data[record + CR_FLAGS], data[record + CR_TEXADDR], data[record + CR_TEXWIDTH], data[record + CR_TEXHEIGHT]);
-	gl_Position = vec4(pos * pc.inv_size * 2.0 - 1.0, z * (1.0 / 16777216.0), 1.0);
+	gl_Position = vec4(pos * pc.inv_size * 2.0 - 1.0, z, 1.0);
 }

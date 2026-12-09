@@ -46,6 +46,7 @@ public:
 		bool texture;               // render_texture_scan, else render_color_scan
 		bool alpha_test;
 		u32 zmode;                  // 7: no depth test or write, else less or equal
+		bool depth_write;           // the depth mask
 		u32 blend_src, blend_dst;   // blend factors: 0 zero, 1 one, 4 alpha, 5 1 - alpha
 		u32 tex_format;             // (tex_format >> 2) & 7
 		u32 tex_address;            // in 32-bit words
