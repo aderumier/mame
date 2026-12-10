@@ -640,6 +640,7 @@ private:
 	void video_reg_w(u32 reg, u32 data);
 
 	u16 tlcs_ide0_r(offs_t offset);
+	void tlcs_ide0_w(offs_t offset, u16 data);
 	u16 tlcs_ide1_r(offs_t offset);
 	u8 tlcs_common_r(offs_t offset);
 	void tlcs_common_w(offs_t offset, u8 data);
@@ -708,7 +709,7 @@ private:
 
 	enum : u8 { SND_IDLE, SND_KICK, SND_UPLOAD, SND_RUNNING };
 
-	bool m_real_sound = false;      // set by the games it is known to work with
+	bool m_real_sound = true;       // off for the games whose sound load doesn't work
 	u8 m_snd_mbox[0x1000]{};        // IDT7133 dual port RAM, TLCS <-> MN
 	u8 m_snd_state = SND_IDLE;
 	u8 m_snd_next_status = 0;
@@ -717,6 +718,8 @@ private:
 	u16 m_zsg_wa_hi = 0;
 	u16 m_zsg_wd_lo = 0;
 	bool m_fake_ide_irq = false;
+	bool m_ide_acked = true;
+	bool m_ide_lost = false;
 	emu_timer *m_snd_timer = nullptr;
 	emu_timer *m_ide_irq_timer = nullptr;
 
@@ -2880,9 +2883,10 @@ u16 taitotz_state::tlcs_ide0_r(offs_t offset)
 		d &= ~0x2;
 
 		// HACK: MAME's ATA raises the next sector interrupt 400ns after the
-		// data read, while the line is still up (the status wasn't read yet),
-		// so the TLCS (edge triggered INT2) misses it on the multi-sector
-		// reads of the sound load: raise it again after the status read
+		// data read; when the TLCS reads the data before the status, that's
+		// before the previous interrupt was acknowledged and the TLCS (edge
+		// triggered INT2) misses it on the multi-sector reads of the sound
+		// load: raise it again after the status read
 		if (m_real_sound && !machine().side_effects_disabled())
 		{
 			if (m_fake_ide_irq)
@@ -2890,11 +2894,24 @@ u16 taitotz_state::tlcs_ide0_r(offs_t offset)
 				m_fake_ide_irq = false;
 				m_iocpu->set_input_line(TLCS900_INT2, CLEAR_LINE);
 			}
-			if ((d & 0x88) == 0x08)
+			if (m_ide_lost && (d & 0x88) == 0x08)
 				m_ide_irq_timer->adjust(attotime::from_usec(5));
+			m_ide_lost = false;
+			m_ide_acked = true;
 		}
 	}
 	return d;
+}
+
+void taitotz_state::tlcs_ide0_w(offs_t offset, u16 data)
+{
+	if (offset == 7)
+	{
+		// new command
+		m_ide_acked = true;
+		m_ide_lost = false;
+	}
+	m_ata->cs0_w(offset, data);
 }
 
 TIMER_CALLBACK_MEMBER(taitotz_state::ide_irq_cb)
@@ -2947,7 +2964,7 @@ void taitotz_state::tlcs900h_mem(address_map &map)
 	map(0x044000, 0x04400f).rw(FUNC(taitotz_state::tlcs_rtc_r), FUNC(taitotz_state::tlcs_rtc_w));
 	map(0x060000, 0x061fff).rw(FUNC(taitotz_state::tlcs_common_r), FUNC(taitotz_state::tlcs_common_w));
 	map(0x064000, 0x064fff).rw(FUNC(taitotz_state::snd_mbox_r), FUNC(taitotz_state::snd_mbox_w)); // MBox (IDT7133, to the sound CPU)
-	map(0x068000, 0x06800f).w(m_ata, FUNC(ata_interface_device::cs0_w)).r(FUNC(taitotz_state::tlcs_ide0_r));
+	map(0x068000, 0x06800f).rw(FUNC(taitotz_state::tlcs_ide0_r), FUNC(taitotz_state::tlcs_ide0_w));
 	map(0x06c000, 0x06c00f).w(m_ata, FUNC(ata_interface_device::cs1_w)).r(FUNC(taitotz_state::tlcs_ide1_r));
 	map(0xfc0000, 0xffffff).rom().region("io_cpu", 0);
 }
@@ -2968,7 +2985,7 @@ void taitotz_state::landhigh_tlcs900h_mem(address_map &map)
 	map(0x404000, 0x40400f).rw(FUNC(taitotz_state::tlcs_rtc_r), FUNC(taitotz_state::tlcs_rtc_w));
 	map(0x900000, 0x901fff).rw(FUNC(taitotz_state::tlcs_common_r), FUNC(taitotz_state::tlcs_common_w));
 	map(0x910000, 0x910fff).rw(FUNC(taitotz_state::snd_mbox_r), FUNC(taitotz_state::snd_mbox_w)); // MBox (IDT7133, to the sound CPU)
-	map(0x908000, 0x90800f).w(m_ata, FUNC(ata_interface_device::cs0_w)).r(FUNC(taitotz_state::tlcs_ide0_r));
+	map(0x908000, 0x90800f).rw(FUNC(taitotz_state::tlcs_ide0_r), FUNC(taitotz_state::tlcs_ide0_w));
 	map(0x918000, 0x91800f).w(m_ata, FUNC(ata_interface_device::cs1_w)).r(FUNC(taitotz_state::tlcs_ide1_r));
 	map(0xfc0000, 0xffffff).rom().region("io_cpu", 0);
 }
@@ -3665,6 +3682,8 @@ void taitotz_state::machine_start()
 	save_item(NAME(m_zsg_wa_hi));
 	save_item(NAME(m_zsg_wd_lo));
 	save_item(NAME(m_fake_ide_irq));
+	save_item(NAME(m_ide_acked));
+	save_item(NAME(m_ide_lost));
 
 	save_item(NAME(m_scr_base));
 	save_item(NAME(m_video_unk_reg));
@@ -3704,7 +3723,14 @@ void taitotz_state::vblank(int state)
 
 void taitotz_state::ide_interrupt(int state)
 {
-	m_iocpu->set_input_line(TLCS900_INT2, state);
+	if (state)
+	{
+		if (!m_ide_acked || m_fake_ide_irq)
+			m_ide_lost = true;
+		m_ide_acked = false;
+	}
+	if (!m_fake_ide_irq)
+		m_iocpu->set_input_line(TLCS900_INT2, state);
 }
 
 void taitotz_state::taitotz(machine_config &config)
@@ -3840,7 +3866,6 @@ void taitotz_state::init_landhigha()
 
 void taitotz_state::init_batlgear()
 {
-	m_real_sound = true;
 	init_taitotz_111a();
 
 	// unknown, not used by BIOS 1.11a
@@ -3851,7 +3876,6 @@ void taitotz_state::init_batlgear()
 
 void taitotz_state::init_batlgr2()
 {
-	m_real_sound = true;
 	init_taitotz_152();
 
 	m_hdd_serial_number = BATLGR2_HDD_SERIAL;
@@ -3861,7 +3885,6 @@ void taitotz_state::init_batlgr2()
 
 void taitotz_state::init_batlgr2a()
 {
-	m_real_sound = true;
 	init_taitotz_152();
 
 	m_hdd_serial_number = BATLGR2A_HDD_SERIAL;
@@ -3890,6 +3913,7 @@ void taitotz_state::init_raizpin()
 
 void taitotz_state::init_raizpinj()
 {
+	m_real_sound = false;  // the sound files on the bad dump HDD don't load
 	init_taitotz_152();
 
 	m_hdd_serial_number = RAIZPINJ_HDD_SERIAL;
@@ -4150,12 +4174,12 @@ ROM_END
 
 GAME( 1999, taitotz,   0,        taitotz,  taitotz,  taitotz_state, empty_init,    ROT0, "Taito", "Type Zero BIOS", MACHINE_NO_SOUND | MACHINE_NOT_WORKING | MACHINE_IS_BIOS_ROOT )
 GAME( 1999, batlgear,  taitotz,  taitotz,  batlgr2,  taitotz_state, init_batlgear, ROT0, "Taito", "Battle Gear (VER.2.40A)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
-GAME( 1999, landhigh,  taitotz,  landhigh, landhigh, taitotz_state, init_landhigh, ROT0, "Taito", "Landing High Japan (VER.2.01OK, single monitor)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND )
-GAME( 1999, landhigha, landhigh, landhigh, landhigh, taitotz_state, init_landhigha,ROT0, "Taito", "Landing High Japan (VER.2.02O)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND ) // instruments on sub monitor, requires sub monitor-compatible board
-GAME( 1999, pwrshovl,  taitotz,  taitotz,  pwrshovl, taitotz_state, init_pwrshovl, ROT0, "Taito", "Power Shovel ni Norou!! - Power Shovel Simulator (VER.2.07J)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND ) // 1999/8/5 19:13:35
-GAME( 2000, batlgr2,   taitotz,  taitotz,  batlgr2,  taitotz_state, init_batlgr2,  ROT0, "Taito", "Battle Gear 2 (VER.2.04J)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND | MACHINE_NODEVICE_LAN )
-GAME( 2000, batlgr2a,  batlgr2,  taitotz,  batlgr2,  taitotz_state, init_batlgr2a, ROT0, "Taito", "Battle Gear 2 (VER.2.01J, Side by Side conversion)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND | MACHINE_NODEVICE_LAN ) // "BATTLE GEAR2(S)" on test menu
-GAME( 2000, dendego3,  taitotz,  taitotz,  dendego3, taitotz_state, init_dendego3, ROT0, "Taito", "Densha de GO 3! Tsukin-hen (VER.2.03J)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND ) // 2001/01/27 09:52:56
-GAME( 2001, styphp,    taitotz,  taitotz,  styphp,   taitotz_state, init_styphp,   ROT0, "Taito", "Stunt Typhoon Plus (VER.2.04J)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND )
-GAME( 2002, raizpin,   taitotz,  taitotz,  taitotz,  taitotz_state, init_raizpin,  ROT0, "Taito", "Raizin Ping Pong (VER.2.01O)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND )
+GAME( 1999, landhigh,  taitotz,  landhigh, landhigh, taitotz_state, init_landhigh, ROT0, "Taito", "Landing High Japan (VER.2.01OK, single monitor)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND )
+GAME( 1999, landhigha, landhigh, landhigh, landhigh, taitotz_state, init_landhigha,ROT0, "Taito", "Landing High Japan (VER.2.02O)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND ) // instruments on sub monitor, requires sub monitor-compatible board
+GAME( 1999, pwrshovl,  taitotz,  taitotz,  pwrshovl, taitotz_state, init_pwrshovl, ROT0, "Taito", "Power Shovel ni Norou!! - Power Shovel Simulator (VER.2.07J)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND ) // 1999/8/5 19:13:35
+GAME( 2000, batlgr2,   taitotz,  taitotz,  batlgr2,  taitotz_state, init_batlgr2,  ROT0, "Taito", "Battle Gear 2 (VER.2.04J)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
+GAME( 2000, batlgr2a,  batlgr2,  taitotz,  batlgr2,  taitotz_state, init_batlgr2a, ROT0, "Taito", "Battle Gear 2 (VER.2.01J, Side by Side conversion)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN ) // "BATTLE GEAR2(S)" on test menu
+GAME( 2000, dendego3,  taitotz,  taitotz,  dendego3, taitotz_state, init_dendego3, ROT0, "Taito", "Densha de GO 3! Tsukin-hen (VER.2.03J)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND ) // 2001/01/27 09:52:56
+GAME( 2001, styphp,    taitotz,  taitotz,  styphp,   taitotz_state, init_styphp,   ROT0, "Taito", "Stunt Typhoon Plus (VER.2.04J)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND )
+GAME( 2002, raizpin,   taitotz,  taitotz,  taitotz,  taitotz_state, init_raizpin,  ROT0, "Taito", "Raizin Ping Pong (VER.2.01O)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND )
 GAME( 2002, raizpinj,  raizpin,  taitotz,  taitotz,  taitotz_state, init_raizpinj, ROT0, "Taito", "Raizin Ping Pong (VER.2.01J)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND )
