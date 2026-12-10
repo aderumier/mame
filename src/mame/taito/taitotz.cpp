@@ -1857,7 +1857,7 @@ u32 taitotz_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, co
 		// the read-back memory; without a display (-video none), sampled
 		// into the native bitmap
 		bitmap_rgb32 *frame = nullptr;
-		if (m_vk->update(&m_screen_ram[m_scr_base], cliprect, screen.visible_area(), frame, flipping, m_video_unk_reg[9]))
+		if (m_vk->update(&m_screen_ram[m_scr_base], cliprect, screen.visible_area(), frame, flipping))
 		{
 			if (frame && m_hires->active())
 			{
@@ -1896,8 +1896,10 @@ u32 taitotz_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, co
 		for (int i = 0; i < 512; i++)
 		{
 			u16 p = *screen_src++;
-			// opaque pixels, but for the key color of video register 0x20000009 if its bit 15 is set
-			if ((p & 0x8000) && !(BIT(m_video_unk_reg[9], 15) && (p & 0x7fff) == (m_video_unk_reg[9] & 0x7fff)))
+			// opaque pixels (the games all write 0x8000 to video register
+			// 0x20000009, but keying black out would remove the black outlines
+			// of the 2D text)
+			if (p & 0x8000)
 			{
 				int r = ((p >> 10) & 0x1f) << (3 + 16);
 				int g = ((p >> 5) & 0x1f) << (3 + 8);

@@ -66,8 +66,7 @@ public:
 	// frame is a bitmap in high-resolution screen coordinates over the
 	// read-back memory, intact until the next frame is shown, else nullptr;
 	// false if the GPU failed
-	// key: video register 0x20000009, a 2D color shown as transparent when bit 15 is set
-	bool update(u32 const *overlay, rectangle const &cliprect, rectangle const &visible, bitmap_rgb32 *&frame, bool flipping, u32 key = 0);
+	bool update(u32 const *overlay, rectangle const &cliprect, rectangle const &visible, bitmap_rgb32 *&frame, bool flipping);
 
 	// the game flipped the frame buffers: the frame drawn is shown from now
 	// on, the next one drawn into a cleared frame buffer

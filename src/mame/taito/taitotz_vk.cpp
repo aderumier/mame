@@ -1096,7 +1096,7 @@ void taitotz_vk::flip()
 }
 
 
-bool taitotz_vk::update(u32 const *overlay, rectangle const &cliprect, rectangle const &visible, bitmap_rgb32 *&frame, bool flipping, u32 key)
+bool taitotz_vk::update(u32 const *overlay, rectangle const &cliprect, rectangle const &visible, bitmap_rgb32 *&frame, bool flipping)
 {
 	impl &s = *m;
 	frame = nullptr;
@@ -1114,19 +1114,6 @@ bool taitotz_vk::update(u32 const *overlay, rectangle const &cliprect, rectangle
 		size_t const words = size_t(last + 1 - first) * (OVERLAY_WIDTH / 2);
 		s.values.resize(s.values.size() + words);
 		std::memcpy(&s.values[push.base], overlay + size_t(first) * (OVERLAY_WIDTH / 2), words * 4);
-		if (BIT(key, 15))
-		{
-			// the key color is transparent
-			u32 const k = key & 0x7fff;
-			for (size_t i = 0; i < words; i++)
-			{
-				u32 &w = s.values[push.base + i];
-				if ((w & 0xffff) == (0x8000 | k))
-					w &= ~0x8000u;
-				if ((w >> 16) == (0x8000 | k))
-					w &= ~0x80000000u;
-			}
-		}
 	}
 	return s.mix(push, cliprect.top(), cliprect.bottom(), visible, flipping, frame);
 }
