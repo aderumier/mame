@@ -341,6 +341,11 @@
 
 #include "corefloat.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <iterator>
+
 #define LOG_DEBUG_STATES   (1U << 1)
 
 #define VERBOSE (0)
@@ -509,20 +514,8 @@ public:
 	bool is_half_full();
 	bool is_full();
 	void flush();
-
-	// grows the FIFO, keeping what it holds
-	void resize(int size)
-	{
-		if (size <= m_size)
-			return;
-		auto data = std::make_unique<uint64_t[]>(size);
-		for (int i = 0; i < m_num; i++)
-			data[i] = m_data[(m_rpos + i) % m_size];
-		m_data = std::move(data);
-		m_size = size;
-		m_rpos = 0;
-		m_wpos = m_num % m_size;
-	}
+	void clear() { m_num = m_rpos = m_wpos = 0; }       // empties it without an event
+	uint64_t peek() const { return m_num ? m_data[m_rpos] : 0; }   // the next value, left in place
 
 private:
 	int m_size;
@@ -558,9 +551,6 @@ public:
 		m_gfx_ram0(*this, "gfx_main_ram_0"),
 		m_gfx_ram1(*this, "gfx_main_ram_1"),
 		m_adc(*this, "adc1038"),
-		m_analog(*this, "ANALOG%u", 0U),
-		m_lan_in(*this, "LAN"),
-		m_sub_in(*this, "SUB_IN"),
 		m_mailbox_timeout(nullptr),
 		m_mailbox_posted(false)
 	{
@@ -582,9 +572,6 @@ public:
 	required_shared_ptr<uint64_t> m_gfx_ram0;
 	required_shared_ptr<uint64_t> m_gfx_ram1;
 	required_device<adc1038_device> m_adc;
-	optional_ioport_array<5> m_analog;
-	optional_ioport m_lan_in;
-	optional_ioport m_sub_in;
 
 	uint64_t main_comram_r(offs_t offset, uint64_t mem_mask = ~0);
 	void main_comram_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
@@ -605,7 +592,6 @@ public:
 	void sub_mainbd_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	uint32_t sub_psac2_r();
 	uint16_t sub_lan_r(offs_t offset);
-	void sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	void sub_sound_dma_w(offs_t offset, uint32_t data);
 
 	void gfx_fifo0_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
@@ -621,7 +607,6 @@ public:
 	void sub_jvs_w(uint8_t data);
 
 	void ide_interrupt(int state);
-	void racjamdx_patch_sub();
 
 	std::unique_ptr<cobra_renderer> m_renderer;
 
@@ -681,12 +666,6 @@ public:
 	int m_gfx_debug_state_wc = 0;
 
 	uint32_t m_sub_interrupt = 0;
-	bool m_racjamdx_patch_sub = false;
-
-	// ADC1038 on the sub board (Racing Jam DX: steering, pedals)
-	uint8_t m_wheel_motor = 0;
-	bool m_wheel_test_done = false;
-	int adc_input(int input);
 
 	uint8_t m_gfx_unk_flag = 0;
 	uint32_t m_gfx_re_command_word1 = 0;
@@ -706,7 +685,6 @@ public:
 	std::unique_ptr<int16_t[]> m_sound_dma_buffer_r;
 	uint32_t m_sound_dma_ptr = 0;
 
-	void init_racjamdx();
 	void init_bujutsu();
 	void init_cobra();
 	virtual void machine_start() override ATTR_COLD;
@@ -725,13 +703,46 @@ public:
 	void rf5c400_map(address_map &map) ATTR_COLD;
 };
 
+class racjamdx_state : public cobra_state
+{
+public:
+	racjamdx_state(const machine_config &mconfig, device_type type, const char *tag)
+		: cobra_state(mconfig, type, tag),
+		m_analog(*this, "ANALOG%u", 0U),
+		m_lan_in(*this, "LAN"),
+		m_sub_in(*this, "SUB_IN")
+	{
+	}
+
+	void racjamdx(machine_config &config) ATTR_COLD;
+	void init_racjamdx() ATTR_COLD;
+
+protected:
+	virtual void machine_reset() override ATTR_COLD;
+
+private:
+	required_ioport_array<5> m_analog;
+	required_ioport m_lan_in;
+	required_ioport m_sub_in;
+
+	// the steering wheel motor on the LAN board
+	uint8_t m_wheel_motor = 0;
+	bool m_wheel_test_done = false;
+
+	int adc_input(int input);
+	uint32_t sub_config_r(offs_t offset, uint32_t mem_mask = ~0);
+	uint32_t sub_psac2_r();
+	void sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
+
+	void racjamdx_sub_map(address_map &map) ATTR_COLD;
+};
+
 // the depth compare: the depth buffer holds 1/Z (it interpolates
-// linearly across the screen, Z doesn't: the large road and sky polygons
-// of Racing Jam DX's circuits went in front of the near road), nearer is
-// larger; zmode 7 always passes and leaves the depth buffer alone (the 2D
-// drawn over the 3D, Racing Jam DX's car select background); the others
-// (1, 2 and 3 seen) as nearer or equal
-static inline bool depth_test(uint32_t zmode, float z, float stored)
+// linearly across the screen, Z doesn't), nearer is larger; zmode 7
+// always passes and leaves the depth buffer alone (the 2D drawn over the
+// 3D, Racing Jam DX's car select background); the others (1, 2 and 3
+// seen) as nearer or equal
+bool depth_test(uint32_t zmode, float z, float stored)
 {
 	return (zmode == 7) || (z >= stored);
 }
@@ -739,7 +750,7 @@ static inline bool depth_test(uint32_t zmode, float z, float stored)
 // the blend mode: source and destination factors in bits 20-23 and 12-15
 // (0 zero, 1 one, 4 source alpha, 5 one minus source alpha, as in OpenGL);
 // 0 (before it is set) blends with the alpha of textures
-static inline void blend_factors(uint32_t blend, bool texture, int a, int &fs, int &fd)
+void blend_factors(uint32_t blend, bool texture, int a, int &fs, int &fd)
 {
 	int src = (blend >> 20) & 0xf;
 	int dst = (blend >> 12) & 0xf;
@@ -777,8 +788,8 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 	float dgg = extent.param[POLY_G].dpdx;
 	float gb = extent.param[POLY_B].start;
 	float dgb = extent.param[POLY_B].dpdx;
-	[[maybe_unused]] float ga = extent.param[POLY_A].start;
-	[[maybe_unused]] float dga = extent.param[POLY_A].dpdx;
+	float ga = extent.param[POLY_A].start;
+	float dga = extent.param[POLY_A].dpdx;
 
 	uint32_t zmode = extradata.zmode;
 	bool const depth_write = extradata.depth_write;
@@ -797,7 +808,7 @@ void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent,
 			if (b > 255) b = 255;
 
 			int fs, fd;
-			blend_factors(blend, false, std::clamp((int)ga, 0, 255), fs, fd);
+			blend_factors(blend, false, std::clamp(int(ga), 0, 255), fs, fd);
 			if ((fs != 256) || (fd != 0))
 			{
 				r = std::min<uint32_t>(((r * fs) >> 8) + ((((fb[x] >> 16) & 0xff) * fd) >> 8), 255);
@@ -908,8 +919,8 @@ void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &exten
 
 #if !ENABLE_BILINEAR
 
-			iu = (int)floorf((u * oow) * texture_width);
-			iv = (int)floorf((v * oow) * texture_height);
+			iu = int(floorf((u * oow) * texture_width));
+			iv = int(floorf((v * oow) * texture_height));
 
 			rgb_t texel = texture_fetch(tex_address, iu, iv, texture_width, texture_height, tex_format);
 
@@ -917,8 +928,8 @@ void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &exten
 
 			float tex_u = (u * oow) * texture_width;
 			float tex_v = (v * oow) * texture_height;
-			iu = (int)floorf(tex_u);
-			iv = (int)floorf(tex_v);
+			iu = int(floorf(tex_u));
+			iv = int(floorf(tex_v));
 
 			float lerp_u = tex_u - (float)(iu);
 			float lerp_v = tex_v - (float)(iv);
@@ -1405,8 +1416,11 @@ uint64_t cobra_state::main_fifo_r(offs_t offset, uint64_t mem_mask)
 		// Register 0xffff0002:
 		// Sub-to-Main FIFO read data
 
-		uint64_t value;
-		m_s2mfifo->pop(m_maincpu.target(), &value);
+		uint64_t value = 0;
+		if (machine().side_effects_disabled())
+			value = m_s2mfifo->peek();
+		else
+			m_s2mfifo->pop(m_maincpu.target(), &value);
 
 		r |= (uint64_t)(value & 0xff) << 40;
 	}
@@ -1542,9 +1556,7 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 	{
 		// Register 0xffff0007:
 		// Interrupt enable for the frame interrupt, acknowledged by
-		// clearing it (it was the M2S FIFO's: Racing Jam DX disables
-		// that in 0xffff0006, its M2S interrupts went unacknowledged
-		// between frames, an interrupt storm slowing its menus)
+		// clearing it
 		//
 		// 7 6 5 4 3 2 1 0
 		//----------------
@@ -1609,6 +1621,48 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 				sub_ram[0x23f4 / 4] = 0x4800001c;           // skip "Lanc Fpga2 Initialize error"
 				sub_ram[0x246c / 4] = 0x60000000;           // skip external interrupt setup
 				sub_ram[0x2510 / 4] = 0x48000014;           // skip config-dependent setup
+
+				// HACK: the disk request queue (32 entries) is indexed from 0
+				// until it empties; it does not empty while the main board
+				// loads files during the sound sample upload at boot, and the
+				// index runs past it into the ATA driver's state (a course
+				// file is then not read, and the main board crashes on it):
+				// make the indices wrap.
+				// FIXME: the queue should drain; the ATA or sound DMA timing
+				// is the suspect
+				static constexpr uint32_t queue_offs[] = { 0x105d8, 0x105dc, 0x10790, 0x10798, 0x1079c, 0x107a0, 0x107a4, 0x107a8 };
+				static constexpr uint32_t queue_old[] = { 0x91240018, 0x83640018, 0x40820014, 0x801f0018, 0x901f001c, 0x48000010, 0x801f001c, 0x30000001 };
+				static constexpr uint32_t queue_new[] = {
+					0x553b06fe,     // rlwinm r27,r9,0,27,31    head = (head + 1) & 31
+					0x93640018,     // stw r27,0x18(r4)
+					0x40820010,     // bne 0x800107a0
+					0x901f001c,     // stw r0,0x1c(r31)         emptied: tail = head = -1
+					0x48000014,     // b 0x800107b0
+					0x801f001c,     // lwz r0,0x1c(r31)
+					0x30000001,     // addic r0,r0,1
+					0x540006fe };   // rlwinm r0,r0,0,27,31     tail = (tail + 1) & 31
+				bool queue_found = true;
+				for (int i = 0; i < std::size(queue_offs); i++)
+					queue_found = queue_found && (m_sub_ram[queue_offs[i] / 4] == queue_old[i]);
+				if (queue_found)
+				{
+					for (int i = 0; i < std::size(queue_offs); i++)
+						m_sub_ram[queue_offs[i] / 4] = queue_new[i];
+					m_subcpu->signal_external_write(0x105d8, 8);
+					m_subcpu->signal_external_write(0x10790, 0x20);
+				}
+
+				// HACK: let the external interrupt dispatcher return without
+				// an error when it finds no source (it is fatal otherwise).
+				// FIXME: an input line the sub board clears itself (reading
+				// the vblank status, emptying the main-to-sub FIFO) is only
+				// cleared at the next synchronisation, so the CPU can still
+				// take that interrupt
+				if (m_sub_ram[0x2090 / 4] == 0x3860ffff)
+				{
+					m_sub_ram[0x2090 / 4] = 0x38600000;     // li r3,0
+					m_subcpu->signal_external_write(0x2090, 4);
+				}
 
 				gfx_ram[(0x386354^4) / 4] = 0x38600000;     // skip check_one_scene() in drawcheck()
 			}
@@ -1737,7 +1791,10 @@ uint32_t cobra_state::sub_mainbd_r(offs_t offset, uint32_t mem_mask)
 		// M2S FIFO read
 
 		uint64_t value = 0;
-		m_m2sfifo->pop(m_subcpu.target(), &value);
+		if (machine().side_effects_disabled())
+			value = m_m2sfifo->peek();
+		else
+			m_m2sfifo->pop(m_subcpu.target(), &value);
 
 		r |= (value & 0xff) << 24;
 	}
@@ -1862,11 +1919,6 @@ uint32_t cobra_state::sub_config_r(offs_t offset, uint32_t mem_mask)
 {
 	uint32_t r = 0;
 
-	if (ACCESSING_BITS_24_31)
-	{
-		// switches (Racing Jam DX: coins), active low
-		r |= (m_sub_in.read_safe(0) & 0xff) << 24;
-	}
 	if (ACCESSING_BITS_8_15)
 	{
 		r |= (0x2) << 8;        // if bit 0x2 is zero, maskrom boot
@@ -1896,17 +1948,32 @@ void cobra_state::sub_config_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 	}
 }
 
-int cobra_state::adc_input(int input)
+uint32_t racjamdx_state::sub_config_r(offs_t offset, uint32_t mem_mask)
 {
-	if ((input >= 5) || !m_analog[input].found())
+	uint32_t r = cobra_state::sub_config_r(offset, mem_mask);
+
+	if (ACCESSING_BITS_24_31)
+	{
+		// switches, active low
+		r |= (m_sub_in->read() & 0xff) << 24;
+	}
+
+	return r;
+}
+
+int racjamdx_state::adc_input(int input)
+{
+	if (input >= 5)
 		return 0;
 	int value = m_analog[input]->read() & 0x3ff;
 	if ((input == 0) && !m_wheel_test_done && (std::abs(value - 0x200) < 0x20))
 	{
 		// nobody holds the wheel: the motor turns it (the game checks at
-		// startup that it moves left then right); not after that test:
-		// in the race the player holds it, and the self-centring and
-		// vibration the game drives made the steering oscillate
+		// startup that it moves left then right)
+		// HACK: the wheel follows the motor only until the end of that
+		// test, which the hardware doesn't know of; the player holds the
+		// wheel after it.
+		// FIXME: model the wheel following the motor throughout
 		int const torque = (m_wheel_motor & 0x0f) * 0x22;
 		value = std::clamp<int>(value + ((m_wheel_motor & 0x10) ? torque : -torque), 0, 0x3ff);
 	}
@@ -1929,12 +1996,15 @@ void cobra_state::sub_comram_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 
 uint32_t cobra_state::sub_psac2_r()
 {
-	// the LAN board's switches; bits 4-6 follow its video timing (the boot
-	// ROM measures the time between their edges)
-	uint32_t r = m_lan_in.read_safe(0xffffffff) & ~0x70;
-	if (m_screen->vblank())
-		r |= 0x70;
-	return r;
+	// bits 4-6 follow the video timing (the boot ROM measures the time
+	// between their edges)
+	return m_screen->vblank() ? 0x70 : 0x00;
+}
+
+uint32_t racjamdx_state::sub_psac2_r()
+{
+	// the LAN board's switches
+	return (m_lan_in->read() & ~0x70) | cobra_state::sub_psac2_r();
 }
 
 uint16_t cobra_state::sub_lan_r(offs_t offset)
@@ -1947,10 +2017,10 @@ uint16_t cobra_state::sub_lan_r(offs_t offset)
 	return 0;
 }
 
-void cobra_state::sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+void racjamdx_state::sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
-	// Racing Jam DX: the steering wheel motor, bits 0-3 the torque, bit 4
-	// the direction (to the right)
+	// the steering wheel motor, bits 0-3 the torque, bit 4 the direction
+	// (to the right)
 	if ((offset == 0) && ACCESSING_BITS_24_31)
 	{
 		uint8_t const motor = data >> 24;
@@ -2013,7 +2083,7 @@ void cobra_state::cobra_sub_map(address_map &map)
 	map(0x78220000, 0x7823ffff).rw(m_k001604, FUNC(k001604_device::tile_r), FUNC(k001604_device::tile_w));            // PSAC tile RAM
 	map(0x78240000, 0x7827ffff).rw(m_k001604, FUNC(k001604_device::char_r), FUNC(k001604_device::char_w));            // PSAC character RAM
 	map(0x78280000, 0x782800ff).r(FUNC(cobra_state::sub_lan_r)).nopw();           // LAN controller
-	map(0x78300000, 0x7830000f).rw(FUNC(cobra_state::sub_psac2_r), FUNC(cobra_state::sub_psac2_w));           // PSAC
+	map(0x78300000, 0x7830000f).r(FUNC(cobra_state::sub_psac2_r)).nopw();           // PSAC
 	map(0x7e000000, 0x7e000003).rw(FUNC(cobra_state::sub_unk7e_r), FUNC(cobra_state::sub_debug_w));
 	map(0x7e040000, 0x7e041fff).rw("m48t58", FUNC(timekeeper_device::read), FUNC(timekeeper_device::write));    /* M48T58Y RTC/NVRAM */
 	map(0x7e180000, 0x7e180003).rw(FUNC(cobra_state::sub_unk1_r), FUNC(cobra_state::sub_unk1_w));             // TMS57002?
@@ -2022,6 +2092,13 @@ void cobra_state::cobra_sub_map(address_map &map)
 	map(0x7e300000, 0x7e30ffff).noprw();                                           // LANC
 	map(0x7e380000, 0x7e380003).rw(FUNC(cobra_state::sub_mainbd_r), FUNC(cobra_state::sub_mainbd_w));
 	map(0x7ff80000, 0x7fffffff).rom().region("user2", 0);                     /* Boot ROM */
+}
+
+void racjamdx_state::racjamdx_sub_map(address_map &map)
+{
+	cobra_sub_map(map);
+	map(0x78300000, 0x7830000f).rw(FUNC(racjamdx_state::sub_psac2_r), FUNC(racjamdx_state::sub_psac2_w));     // PSAC, LAN board switches and wheel motor
+	map(0x7e200000, 0x7e200003).r(FUNC(racjamdx_state::sub_config_r));
 }
 
 
@@ -2388,8 +2465,9 @@ void cobra_renderer::gfx_fifo_exec()
 				// views): the clipped [-1, 1] of the vertices maps to it; its
 				// top and bottom are those of the clip rectangle, its left
 				// side the rectangle's left (the right is the left - 1, no
-				// horizontal clip); the width isn't in any register found, so
-				// those of the windows seen, else 4:3
+				// horizontal clip)
+				// HACK: the width of the windows seen, else 4:3
+				// FIXME: find the register that holds the window width
 				uint32_t const clip0 = m_gfx_gram[0x40160/4];
 				uint32_t const clip1 = m_gfx_gram[0x40164/4];
 				if ((vp_width == 0.0f) && (clip0 != 0))
@@ -3009,9 +3087,7 @@ uint64_t cobra_state::gfx_unk1_r(offs_t offset, uint64_t mem_mask)
 		v |= 0x78;
 
 		// the low 2 bits: 1 outside vblank (the frames are swapped after
-		// the GFX CPU sees vblank start; toggled at each read, Racing Jam
-		// DX drew and swapped faster than the screen: its attract mode and
-		// race catching up after slow frames)
+		// the GFX CPU sees vblank start)
 		// bit 3 (0x8) may be graphics engine idle flag
 
 		if (!m_screen->vblank())
@@ -3150,8 +3226,7 @@ void cobra_state::gfx_debug_state_w(offs_t offset, uint64_t data, uint64_t mem_m
 		m_gfx_unk_flag = (uint8_t)(data >> 40);
 
 		// set when the GFX CPU waits for the main CPU to start its next
-		// frame: an interrupt (Racing Jam DX's main CPU, noticing it at
-		// the next vblank only, drew its race start at 30 fps)
+		// frame: an interrupt
 		if ((m_gfx_unk_flag & 0x80) && (m_vblank_enable & 0x80))
 		{
 			m_main_int_active |= MAIN_INT_VBLANK;
@@ -3211,12 +3286,12 @@ INPUT_PORTS_START( racjamdx )
 	PORT_BIT( 0x00ff0000, IP_ACTIVE_LOW, IPT_UNKNOWN )
 	// the H-pattern gear shift: left and right select the column, up and
 	// down the gear (1-2, 3-4, 5-6)
-	PORT_BIT( 0x01000000, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT ) PORT_NAME("Gear Shift Left") PORT_CODE(KEYCODE_J)
-	PORT_BIT( 0x02000000, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_NAME("Gear Shift Right") PORT_CODE(KEYCODE_L)
-	PORT_BIT( 0x04000000, IP_ACTIVE_LOW, IPT_JOYSTICK_UP ) PORT_NAME("Gear Shift Up") PORT_CODE(KEYCODE_I)
-	PORT_BIT( 0x08000000, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN ) PORT_NAME("Gear Shift Down") PORT_CODE(KEYCODE_K)
+	PORT_BIT( 0x01000000, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT ) PORT_NAME("Gear Shift Left")
+	PORT_BIT( 0x02000000, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_NAME("Gear Shift Right")
+	PORT_BIT( 0x04000000, IP_ACTIVE_LOW, IPT_JOYSTICK_UP ) PORT_NAME("Gear Shift Up")
+	PORT_BIT( 0x08000000, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN ) PORT_NAME("Gear Shift Down")
 	PORT_BIT( 0x30000000, IP_ACTIVE_LOW, IPT_UNKNOWN )
-	PORT_BIT( 0x40000000, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_NAME("View Change") PORT_CODE(KEYCODE_V)
+	PORT_BIT( 0x40000000, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_NAME("View Change")
 	PORT_BIT( 0x80000000, IP_ACTIVE_LOW, IPT_START1 )
 
 	PORT_START("SUB_IN")
@@ -3235,7 +3310,7 @@ INPUT_PORTS_START( racjamdx )
 	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL3 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Hand Brake Lever")
 
 	PORT_START("ANALOG4")
-	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL3 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Clutch Pedal") PORT_PLAYER(2) PORT_CODE_INC(KEYCODE_LSHIFT)
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL3 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Clutch Pedal") PORT_PLAYER(2)
 INPUT_PORTS_END
 
 void cobra_state::ide_interrupt(int state)
@@ -3251,62 +3326,8 @@ void cobra_state::ide_interrupt(int state)
 }
 
 
-// Racing Jam DX: patches to the sub board's program, once it is loaded
-void cobra_state::racjamdx_patch_sub()
-{
-	uint32_t *const sub_ram = reinterpret_cast<uint32_t *>(m_sub_ram.target());
-
-	// the disk request queue (32 entries) is indexed from 0 until it
-	// empties; it does not empty while the main board loads files during the
-	// sound sample upload at boot, and the index runs past it into the ATA
-	// driver's state (a course file is then not read, and the main board
-	// crashes on it): make the indices wrap
-	static const uint32_t queue_offs[] = { 0x105d8, 0x105dc, 0x10790, 0x10798, 0x1079c, 0x107a0, 0x107a4, 0x107a8 };
-	static const uint32_t queue_old[] = { 0x91240018, 0x83640018, 0x40820014, 0x801f0018, 0x901f001c, 0x48000010, 0x801f001c, 0x30000001 };
-	static const uint32_t queue_new[] = {
-		0x553b06fe,     // rlwinm r27,r9,0,27,31    head = (head + 1) & 31
-		0x93640018,     // stw r27,0x18(r4)
-		0x40820010,     // bne 0x800107a0
-		0x901f001c,     // stw r0,0x1c(r31)         emptied: tail = head = -1
-		0x48000014,     // b 0x800107b0
-		0x801f001c,     // lwz r0,0x1c(r31)
-		0x30000001,     // addic r0,r0,1
-		0x540006fe };   // rlwinm r0,r0,0,27,31     tail = (tail + 1) & 31
-	bool queue_found = true;
-	for (int i = 0; i < std::size(queue_offs); i++)
-		queue_found = queue_found && (sub_ram[queue_offs[i] / 4] == queue_old[i]);
-	if (queue_found)
-	{
-		for (int i = 0; i < std::size(queue_offs); i++)
-			sub_ram[queue_offs[i] / 4] = queue_new[i];
-		m_subcpu->signal_external_write(0x105d8, 8);
-		m_subcpu->signal_external_write(0x10790, 0x20);
-
-		// the main and sub boards both send with interrupts disabled, and
-		// the sub board answers each link status request from the main
-		// board with 2052 bytes: with 2048-byte FIFOs they block each other.
-		// The boot ROMs have tested the FIFOs by now; make them larger.
-		m_m2sfifo->resize(0x10000);
-		m_s2mfifo->resize(0x10000);
-	}
-
-	// an input line cleared by the sub board itself (reading the vblank
-	// status, emptying the main-to-sub FIFO) is cleared at the next
-	// synchronisation, so it can still take that interrupt and find no
-	// source: let its external interrupt dispatcher return without an error
-	// then (it is fatal otherwise)
-	if (sub_ram[0x2090 / 4] == 0x3860ffff)
-	{
-		sub_ram[0x2090 / 4] = 0x38600000;   // li r3,0
-		m_subcpu->signal_external_write(0x2090, 4);
-	}
-}
-
 INTERRUPT_GEN_MEMBER(cobra_state::cobra_vblank)
 {
-	if (m_racjamdx_patch_sub)
-		racjamdx_patch_sub();
-
 	// the sub board gets vblank on its IRQ4 (status bit 5, active low)
 	m_sub_interrupt &= ~0x20;
 	m_subcpu->set_input_line(PPC_IRQ_LINE_4, ASSERT_LINE);
@@ -3316,9 +3337,7 @@ INTERRUPT_GEN_MEMBER(cobra_state::cobra_vblank)
 		m_gfx_unk_flag = 0x80;
 	}
 	// the frame interrupt, the games' frame clock (Racing Jam DX
-	// timestamps it to time its frames, and reads its coins): it read
-	// as always active, every interrupt (the FIFOs' while loading) was a
-	// frame, the attract mode ran up to 8 times too fast after the boot
+	// timestamps it to time its frames, and reads its coins)
 	if (m_frame_int_enable & 0x80)
 		m_main_int_active |= MAIN_INT_FRAME;
 	update_main_irq();
@@ -3375,8 +3394,20 @@ void cobra_state::machine_reset()
 {
 	m_sub_interrupt = 0xff;
 
-	// the game tests the wheel motor again
-	m_wheel_test_done = false;
+	// the boot ROMs test the main/sub FIFOs, and expect them empty
+	m_m2sfifo->clear();
+	m_s2mfifo->clear();
+	m_m2s_int_mode = 0;
+	m_s2m_int_mode = 0;
+
+	// the CPU core forgets a pending interrupt on reset
+	m_main_int_active = 0;
+	m_m2s_int_enable = 0;
+	m_frame_int_enable = 0;
+	m_s2m_int_enable = 0;
+	m_vblank_enable = 0;
+	m_main_irq = false;
+	m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
 
 	// a reset abandons any mailbox handshake in progress
 	m_mailbox_posted = false;
@@ -3446,7 +3477,6 @@ void cobra_state::cobra(machine_config &config)
 	M48T58(config, "m48t58");
 
 	ADC1038(config, m_adc, 3'000'000);     // conversion clock unverified
-	m_adc->set_input_callback(FUNC(cobra_state::adc_input));
 
 	K001604(config, m_k001604);     // on the LAN board in Racing Jam DX
 	m_k001604->set_palette(m_palette);
@@ -3459,6 +3489,21 @@ void cobra_state::bujutsu(machine_config &config)
 {
 	cobra(config);
 	KONAMI_WINDY2_JVS_IO_2L12B_PANEL(config, "windy2_jvsio", m_jvs_host);
+}
+
+void racjamdx_state::racjamdx(machine_config &config)
+{
+	cobra(config);
+	m_subcpu->set_addrmap(AS_PROGRAM, &racjamdx_state::racjamdx_sub_map);
+	m_adc->set_input_callback(FUNC(racjamdx_state::adc_input));
+}
+
+void racjamdx_state::machine_reset()
+{
+	cobra_state::machine_reset();
+
+	// the game tests the wheel motor again
+	m_wheel_test_done = false;
 }
 
 void cobra_state::rf5c400_map(address_map& map)
@@ -3603,17 +3648,16 @@ void cobra_state::init_bujutsu()
 	m_has_psac = false;
 }
 
-void cobra_state::init_racjamdx()
+void racjamdx_state::init_racjamdx()
 {
 	init_cobra();
 
-	// the main CPU waits for the GFX CPU to free a command buffer by polling
-	// it with a delay loop (fmul, frsp, bdnz 1000 times) in between: most of
-	// its time in the race; each pass of the loop takes 15 cycles instead of
-	// 3, the loop runs a fifth as often for the same emulated time
+	// HACK: the main CPU waits for the GFX CPU to free a command buffer by
+	// polling it with a delay loop (fmul, frsp, bdnz 1000 times) in between,
+	// most of its time in the race. This makes each pass of the loop take 15
+	// cycles instead of 3 under the DRC only: it changes the timing, the
+	// delay is five times longer.
 	m_maincpu->ppcdrc_add_hotspot(0x00004b84, 0xfc210032, 12);
-
-	m_racjamdx_patch_sub = true;
 
 	// HACK: ROM hacks for sub board...
 	{
@@ -3744,4 +3788,4 @@ ROM_END
 /*************************************************************************/
 
 GAME( 1997, bujutsu,  0, bujutsu, cobra, cobra_state, init_bujutsu,  ROT0, "Konami", "Fighting Wu-Shu 2nd! (ver JAA)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING )
-GAME( 1997, racjamdx, 0, cobra,   racjamdx, cobra_state, init_racjamdx, ROT0, "Konami", "Racing Jam DX", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING | MACHINE_NODEVICE_LAN )
+GAME( 1997, racjamdx, 0, racjamdx, racjamdx, racjamdx_state, init_racjamdx, ROT0, "Konami", "Racing Jam DX", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING | MACHINE_NODEVICE_LAN )

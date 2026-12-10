@@ -66,10 +66,9 @@ void adc1038_device::device_start()
 
 void adc1038_device::device_reset()
 {
+	// CLK, DI and CS are inputs: they keep their levels
 	m_cycle = 0;
-	m_clk = 0;
 	m_adr = 0;
-	m_data_in = 0;
 	m_data_out = 0;
 	m_adc_data = 0;
 	m_sars = 0;
@@ -97,28 +96,28 @@ void adc1038_device::di_write(int state)
 
 void adc1038_device::clk_write(int state)
 {
-	if (m_cs)
+	// while not selected, the clock is ignored
+	if (!m_cs)
 	{
-		// not selected: the clock is ignored
-	}
-	else if (state && !m_clk)
-	{
-		// the multiplexer address on the first three rising edges
-		if (m_cycle < 3)
-			m_adr = (m_cycle == 0) ? (m_data_in << 2) : (m_adr | (m_data_in << (2 - m_cycle)));
-		m_cycle++;
-	}
-	else if (!state && m_clk)
-	{
-		// the next bit of the result on the falling edges
-		m_adc_data <<= 1;
-		m_data_out = BIT(m_adc_data, 9);
-
-		// 4.5 clocks after the fourth rising edge: the conversion starts
-		if ((m_cycle == 8) && !m_sars)
+		if (state && !m_clk)
 		{
-			m_sars = 1;
-			m_conversion_timer->adjust(clocks_to_attotime(41));
+			// the multiplexer address on the first three rising edges
+			if (m_cycle < 3)
+				m_adr = (m_cycle == 0) ? (m_data_in << 2) : (m_adr | (m_data_in << (2 - m_cycle)));
+			m_cycle++;
+		}
+		else if (!state && m_clk)
+		{
+			// the next bit of the result on the falling edges
+			m_adc_data <<= 1;
+			m_data_out = BIT(m_adc_data, 9);
+
+			// 4.5 clocks after the fourth rising edge: the conversion starts
+			if ((m_cycle == 8) && !m_sars)
+			{
+				m_sars = 1;
+				m_conversion_timer->adjust(clocks_to_attotime(41));
+			}
 		}
 	}
 
@@ -130,7 +129,7 @@ void adc1038_device::cs_write(int state)
 	// selected: a frame starts
 	if (m_cs && !state)
 		m_cycle = 0;
-	m_cs = state;
+	m_cs = state ? 1 : 0;
 }
 
 TIMER_CALLBACK_MEMBER(adc1038_device::conversion_done)

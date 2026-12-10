@@ -500,8 +500,8 @@ void gticlub_base_state::sysreg_w(offs_t offset, uint8_t data)
 			if (BIT(data, 6))    // CG Board 0 IRQ Ack
 				m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
 
-			// ADC1038: bit 0 DI, bit 1 CLK; bits 2 and 3 (set together)
-			// deselect it, outside its frames
+			// ADC1038: bit 0 DI, bit 1 CLK; the chip select is a guess (the
+			// game sets bits 2 and 3 together outside its frames)
 			m_adc1038->cs_write((data & 0x0c) ? 1 : 0);
 			m_adc1038->di_write(BIT(data, 0));
 			m_adc1038->clk_write(BIT(data, 1));
@@ -955,14 +955,7 @@ int gticlub_base_state::adc1038_input_callback(int input)
 		return int(m_wheel_position);
 	}
 
-	switch (input)
-	{
-	case 0:  return m_analog[0].read_safe(0);
-	case 1:  return m_analog[1].read_safe(0);
-	case 2:  return m_analog[2].read_safe(0);
-	case 3:  return m_analog[3].read_safe(0);
-	default: return 0;
-	}
+	return (input < 4) ? m_analog[input].read_safe(0) : 0;
 }
 
 /*
@@ -1173,9 +1166,13 @@ void gticlub_state::gticlub(machine_config &config)
 
 	EEPROM_93C56_16BIT(config, "eeprom");
 
-	// conversion clock unverified (the ADC1038 is rated up to 4 MHz): GTI
-	// Club doesn't wait for SARS, and at 4 MHz clocks the next frame during
-	// the conversion (its pedals then don't respond)
+	// HACK: out of spec, the ADC1038's conversion clock is 700 kHz to 4 MHz.
+	// FIXME: the game syncs to SARS once at boot, then reads its five
+	// channels back to back without checking it: each frame starts about
+	// 6.6 us after the previous conversion started, so 41 clocks need
+	// 6.2 MHz or more. The real CPU is probably slower on this loop (the
+	// I/O wait states and branch penalties aren't modelled), or the board
+	// runs the chip faster than rated.
 	ADC1038(config, m_adc1038, 8'000'000);
 	m_adc1038->set_input_callback(FUNC(gticlub_state::adc1038_input_callback));
 	m_wheel_check_at_boot = true;
@@ -1265,9 +1262,8 @@ void hangplt_state::hangplt(machine_config &config)
 
 	EEPROM_93C56_16BIT(config, "eeprom");
 
-	// conversion clock unverified (the ADC1038 is rated up to 4 MHz): GTI
-	// Club doesn't wait for SARS, and at 4 MHz clocks the next frame during
-	// the conversion (its pedals then don't respond)
+	// HACK: out of spec (700 kHz to 4 MHz), the clock GTI Club needs
+	// FIXME: see the GTI Club configuration
 	ADC1038(config, m_adc1038, 8'000'000);
 	m_adc1038->set_input_callback(FUNC(hangplt_state::adc1038_input_callback));
 

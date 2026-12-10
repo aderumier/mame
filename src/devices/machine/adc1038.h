@@ -29,7 +29,7 @@ class adc1038_device : public device_t
 public:
 	typedef device_delegate<int (int input)> input_delegate;
 
-	adc1038_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+	adc1038_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 
 	template <typename... T> void set_input_callback(T &&... args) { m_input_cb.set(std::forward<T>(args)...); }
 
@@ -44,9 +44,9 @@ protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 
+private:
 	TIMER_CALLBACK_MEMBER(conversion_done);
 
-private:
 	// internal state
 	int m_cycle;
 	int m_clk;
@@ -55,7 +55,7 @@ private:
 	int m_data_out;
 	int m_adc_data;
 	int m_sars;
-	int m_cs;
+	uint8_t m_cs;
 	emu_timer *m_conversion_timer;
 
 	input_delegate m_input_cb;
