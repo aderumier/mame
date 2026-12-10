@@ -14,6 +14,7 @@ layout(std430, set = 0, binding = VB_TEXTURE) readonly buffer texture_t { uint t
 layout(location = 0) flat in uint record;
 layout(location = 1) noperspective in vec3 params0;
 layout(location = 2) noperspective in vec3 params1;
+layout(location = 3) noperspective in vec2 params2;
 
 layout(location = 0, index = 0) out vec4 out_color;
 layout(location = 0, index = 1) out vec4 out_keep;
@@ -96,8 +97,8 @@ void main()
 	uint texel = fetch(texture, params0.y * z, params0.z * z);
 	uint texmode = (flags >> TF_MODE_SHIFT) & 3u;
 	// modes 0 (opaque, the road and terrain; in the high half when the
-	// polygon selects it) and 3 (lit; an environment map, not emulated, in
-	// the high half): the colour is in the low half
+	// polygon selects it) and 3 (lit; a second texture in the high half):
+	// the colour is in the low half
 	bool low = ((texmode == 0u) && ((flags & TF_UPPER) == 0u)) || (texmode == 3u);
 	uint texel0 = low ? (texel & 0xffffu) : (texel >> 16);
 	uint texel1 = low ? (texel >> 16) : (texel & 0xffffu);
@@ -129,7 +130,14 @@ void main()
 	{
 		// lighting (params1: the per-vertex light of each component), then
 		// polygon alpha blending
-		ivec3 c = fogged(clamp(ivec3(vec3(c0) * params1), 0, 255), z, fog, false);
+		ivec3 c = clamp(ivec3(vec3(c0) * params1), 0, 255);
+		if ((flags & TF_ENV) != 0u)
+		{
+			// the second texture, added
+			uint env = fetch(texture, params2.x * z, params2.y * z) >> 16;
+			c = min(c + ivec3((env & 0x7c00u) >> 7, (env & 0x03e0u) >> 2, (env & 0x001fu) << 3), 255);
+		}
+		c = fogged(c, z, fog, false);
 		if (alpha_enable && (alpha < 0x1f))
 		{
 			int a = alpha + 1;

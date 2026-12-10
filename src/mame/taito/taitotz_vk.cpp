@@ -557,7 +557,7 @@ void taitotz_vk::impl::add_triangle(vertex const *v, rectangle const &clip, bool
 	tris.resize(base + TR_SIZE, 0);
 	u32 *const r = &tris[base];
 	r[TR_TEXTURE] = texture & 0x7ff;
-	r[TR_FLAGS] = (alpha & TF_ALPHA) | ((texmode & 3) << TF_MODE_SHIFT) | (BIT(texmode, 2) ? TF_UPPER : 0) | (direct ? TF_DIRECT : 0);
+	r[TR_FLAGS] = (alpha & TF_ALPHA) | ((texmode & 3) << TF_MODE_SHIFT) | (BIT(texmode, 2) ? TF_UPPER : 0) | (BIT(texmode, 3) ? TF_ENV : 0) | (direct ? TF_DIRECT : 0);
 	r[TR_FOG] = fog;
 	r[TR_CLIP_MIN] = (clip.left() & 0xffff) | (u32(clip.top() & 0xffff) << 16);
 	r[TR_CLIP_MAX] = (clip.right() & 0xffff) | (u32(clip.bottom() & 0xffff) << 16);
@@ -566,7 +566,7 @@ void taitotz_vk::impl::add_triangle(vertex const *v, rectangle const &clip, bool
 		u32 *const out = &r[TR_VERTS + i * TV_SIZE];
 		out[TV_X] = float_bits(v[i].x * scale);
 		out[TV_Y] = float_bits(v[i].y * scale);
-		for (int p = 0; p < 6; p++)
+		for (int p = 0; p < 8; p++)
 			out[TV_P + p] = float_bits(v[i].p[p]);
 	}
 

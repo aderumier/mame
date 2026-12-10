@@ -775,11 +775,11 @@ private:
 	emu_timer *m_lnk_poll_timer = nullptr;
 };
 
-class taitotz_renderer : public poly_manager<float, taitotz_polydata, 6>
+class taitotz_renderer : public poly_manager<float, taitotz_polydata, 8>
 {
 public:
 	taitotz_renderer(taitotz_state &state, int width, int height, u32 *scrram, u32 *texram)
-		: poly_manager<float, taitotz_polydata, 6>(state.machine()),
+		: poly_manager<float, taitotz_polydata, 8>(state.machine()),
 			m_state(state)
 	{
 		// the render space from the display origin down: the game draws
@@ -835,7 +835,9 @@ private:
 		POLY_V      = 2,
 		POLY_NX     = 3,
 		POLY_NY     = 4,
-		POLY_NZ     = 5
+		POLY_NZ     = 5,
+		POLY_EU     = 6,
+		POLY_EV     = 7
 	};
 
 	static constexpr bool ENABLE_LIGHTING = true;
@@ -1079,6 +1081,10 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 	float voz = extent.param[POLY_V].start;
 	const float dooz = extent.param[POLY_Z].dpdx;
 	const float duoz = extent.param[POLY_U].dpdx;
+	float euoz = extent.param[POLY_EU].start;
+	float evoz = extent.param[POLY_EV].start;
+	const float deuoz = extent.param[POLY_EU].dpdx;
+	const float devoz = extent.param[POLY_EV].dpdx;
 	const float dvoz = extent.param[POLY_V].dpdx;
 
 	float nx = extent.param[POLY_NX].start;
@@ -1204,6 +1210,16 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 				}
 				else
 				{
+					if (BIT(extradata.flags, 3))
+					{
+						// the second texture, added
+						u32 const eaddr = generate_texel_address(s32(euoz * z) & 0x3f, s32(evoz * z) & 0x3f);
+						u32 const env = (texram[eaddr] >> tex1_shift) & 0x7fff;
+						r0 = std::min(r0 + s32((env & 0x7c00) >> 7), 255);
+						g0 = std::min(g0 + s32((env & 0x03e0) >> 2), 255);
+						b0 = std::min(b0 + s32((env & 0x001f) << 3), 255);
+					}
+
 					// polygon alpha blending
 					apply_fog(r0, g0, b0, z, extradata.fog, false);
 					{
@@ -1240,6 +1256,8 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 		ooz += dooz;
 		uoz += duoz;
 		voz += dvoz;
+		euoz += deuoz;
+		evoz += devoz;
 
 		nx += dnx;
 		ny += dny;
@@ -1286,13 +1304,8 @@ int taitotz_renderer::clip_polygon(const vertex_t *v, int num_vertices, PLANE cp
 			float t = line_plane_intersection(&v[i], &v[previ], cp);
 			clipv[clip_verts].x = v[i].x + ((v[previ].x - v[i].x) * t);
 			clipv[clip_verts].y = v[i].y + ((v[previ].y - v[i].y) * t);
-			clipv[clip_verts].p[POLY_Z] = v[i].p[POLY_Z] + ((v[previ].p[POLY_Z] - v[i].p[POLY_Z]) * t);
-			clipv[clip_verts].p[POLY_U] = v[i].p[POLY_U] + ((v[previ].p[POLY_U] - v[i].p[POLY_U]) * t);
-			clipv[clip_verts].p[POLY_V] = v[i].p[POLY_V] + ((v[previ].p[POLY_V] - v[i].p[POLY_V]) * t);
-
-			clipv[clip_verts].p[POLY_NX] = v[i].p[POLY_NX] + ((v[previ].p[POLY_NX] - v[i].p[POLY_NX]) * t);
-			clipv[clip_verts].p[POLY_NY] = v[i].p[POLY_NY] + ((v[previ].p[POLY_NY] - v[i].p[POLY_NY]) * t);
-			clipv[clip_verts].p[POLY_NZ] = v[i].p[POLY_NZ] + ((v[previ].p[POLY_NZ] - v[i].p[POLY_NZ]) * t);
+			for (std::size_t p = 0; p < std::size(v[i].p); p++)
+				clipv[clip_verts].p[p] = v[i].p[p] + ((v[previ].p[p] - v[i].p[p]) * t);
 
 			++clip_verts;
 		}
@@ -1302,13 +1315,8 @@ int taitotz_renderer::clip_polygon(const vertex_t *v, int num_vertices, PLANE cp
 			float t = line_plane_intersection(&v[i], &v[previ], cp);
 			clipv[clip_verts].x = v[i].x + ((v[previ].x - v[i].x) * t);
 			clipv[clip_verts].y = v[i].y + ((v[previ].y - v[i].y) * t);
-			clipv[clip_verts].p[POLY_Z] = v[i].p[POLY_Z] + ((v[previ].p[POLY_Z] - v[i].p[POLY_Z]) * t);
-			clipv[clip_verts].p[POLY_U] = v[i].p[POLY_U] + ((v[previ].p[POLY_U] - v[i].p[POLY_U]) * t);
-			clipv[clip_verts].p[POLY_V] = v[i].p[POLY_V] + ((v[previ].p[POLY_V] - v[i].p[POLY_V]) * t);
-
-			clipv[clip_verts].p[POLY_NX] = v[i].p[POLY_NX] + ((v[previ].p[POLY_NX] - v[i].p[POLY_NX]) * t);
-			clipv[clip_verts].p[POLY_NY] = v[i].p[POLY_NY] + ((v[previ].p[POLY_NY] - v[i].p[POLY_NY]) * t);
-			clipv[clip_verts].p[POLY_NZ] = v[i].p[POLY_NZ] + ((v[previ].p[POLY_NZ] - v[i].p[POLY_NZ]) * t);
+			for (std::size_t p = 0; p < std::size(v[i].p); p++)
+				clipv[clip_verts].p[p] = v[i].p[p] + ((v[previ].p[p] - v[i].p[p]) * t);
 
 			++clip_verts;
 
@@ -1493,6 +1501,12 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 		// mode 0: the color in the high half of the texels, the transparency
 		// still in the low half (the start line banner)
 		bool const upper = BIT(src[index+2], 30) && (tex_switch == 0);
+		// mode 3: the high half of the texels added to the color, sampled at
+		// the texture coordinates (landhigh map names, batlgear countdown) or,
+		// with bit 25 of the third word, at coordinates from the view normal
+		// (the car paint)
+		bool const env = (tex_switch == 3) && BIT(src[index+1], 27);
+		bool const env_normal = env && BIT(src[index+2], 25);
 		bool addblend = false;//!BIT(src[index+2], 26);
 
 		index += 4;
@@ -1539,6 +1553,18 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 			v[i].p[POLY_NY] = m_light_ambient[1] + dot * m_light_diffuse[1];
 			v[i].p[POLY_NZ] = m_light_ambient[2] + dot * m_light_diffuse[2];
 
+			// second texture coordinates
+			if (env_normal && len > 0.0f)
+			{
+				v[i].p[POLY_EU] = (tnx / len * 0.5f + 0.5f) * 63.0f;
+				v[i].p[POLY_EV] = (tny / len * 0.5f + 0.5f) * 63.0f;
+			}
+			else
+			{
+				v[i].p[POLY_EU] = v[i].p[POLY_U];
+				v[i].p[POLY_EV] = v[i].p[POLY_V];
+			}
+
 			index += 4;
 		}
 
@@ -1558,6 +1584,8 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 			v[i].p[POLY_Z] = ooz;
 			v[i].p[POLY_U] *= ooz;
 			v[i].p[POLY_V] *= ooz;
+			v[i].p[POLY_EU] *= ooz;
+			v[i].p[POLY_EV] *= ooz;
 		}
 
 		if (m_vk && !m_offscreen)
@@ -1570,9 +1598,9 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 				{
 					tv[j].x = src_v[j]->x;
 					tv[j].y = src_v[j]->y;
-					std::copy_n(src_v[j]->p.begin(), 6, tv[j].p);
+					std::copy_n(src_v[j]->p.begin(), 8, tv[j].p);
 				}
-				m_vk->triangle(tv, m_cliprect, false, texture, alpha, tex_switch | (upper ? 4 : 0), m_fog);
+				m_vk->triangle(tv, m_cliprect, false, texture, alpha, tex_switch | (upper ? 4 : 0) | (env ? 8 : 0), m_fog);
 			}
 			continue;
 		}
@@ -1581,7 +1609,7 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 		extra.texture = texture;
 		extra.alpha = alpha;
 		extra.addblend = addblend;
-		extra.flags = tex_switch | (upper ? 4 : 0);
+		extra.flags = tex_switch | (upper ? 4 : 0) | (env ? 8 : 0);
 		extra.diffuse_r = 0xff;
 		extra.diffuse_g = 0xff;
 		extra.diffuse_b = 0xff;
@@ -1598,7 +1626,7 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 
 		for (int i = 2; i < num_verts; i++)
 		{
-			render_triangle<6>(m_cliprect, render_delegate(&taitotz_renderer::draw_scanline, this), v[0], v[i - 1], v[i]);
+			render_triangle<8>(m_cliprect, render_delegate(&taitotz_renderer::draw_scanline, this), v[0], v[i - 1], v[i]);
 		}
 	}
 	while (!end);
@@ -1738,7 +1766,7 @@ void taitotz_renderer::process_direct_verts(const u32 *header, const u32 *vert_d
 				tv[j].p[0] = 0.0f;
 				tv[j].p[1] = src_v[j]->p[POLY_U];
 				tv[j].p[2] = src_v[j]->p[POLY_V];
-				tv[j].p[3] = tv[j].p[4] = tv[j].p[5] = 0.0f;
+				tv[j].p[3] = tv[j].p[4] = tv[j].p[5] = tv[j].p[6] = tv[j].p[7] = 0.0f;
 			}
 			m_vk->triangle(tv, m_cliprect, true, header[1] & 0x7ff, header[0] & 0xff, 0);
 		}

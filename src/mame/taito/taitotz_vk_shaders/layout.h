@@ -7,9 +7,9 @@
     Data shared by taitotz_vk.cpp and its shaders, as 32-bit word offsets.
 
     A triangle holds its three vertices in high-resolution pixels, for the
-    GPU to rasterise, and the six parameters the scanline renderers
-    interpolate: 1/Z, U/Z, V/Z and the normal for the transformed objects,
-    U and V for the direct polygons.
+    GPU to rasterise, and the eight parameters the scanline renderers
+    interpolate: 1/Z, U/Z, V/Z, the normal and the second U/Z, V/Z for the
+    transformed objects, U and V for the direct polygons.
 
 ***************************************************************************/
 
@@ -22,13 +22,14 @@
 #define TV_X            0
 #define TV_Y            1
 #define TV_P            2
-#define TV_SIZE         8
+#define TV_SIZE         10
 #define TR_SIZE         (TR_VERTS + 3 * TV_SIZE)
 
 #define TF_ALPHA        0xffu
 #define TF_MODE_SHIFT   8u
 #define TF_DIRECT       0x1000u
 #define TF_UPPER        0x2000u     // mode 0: the color in the high half, the transparency in the low half
+#define TF_ENV          0x4000u     // mode 3: the high half at the second coordinates, added
 
 // the 2D layer over the 3D: 512 x 384 pixels, two per word
 #define OVERLAY_WIDTH   512

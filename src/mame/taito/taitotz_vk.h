@@ -32,11 +32,12 @@ class taitotz_vk
 {
 public:
 	// a vertex in native pixels and the parameters the scanline renderers
-	// interpolate: 1/Z, U/Z, V/Z, normal (objects) or 0, U, V (direct)
+	// interpolate: 1/Z, U/Z, V/Z, normal, second U/Z, V/Z (objects) or 0, U, V
+	// (direct)
 	struct vertex
 	{
 		float x, y;
-		float p[6];
+		float p[8];
 	};
 
 	// width and height: the screen; texture_ram: 0x800000 words
@@ -48,7 +49,8 @@ public:
 	// a triangle of a transformed object (draw_scanline, depth tested) or
 	// of a direct polygon (draw_scanline_noz); alpha: the polygon alpha
 	// (bits 0-4, enabled by bit 7); texmode: the object's texture switch
-	// texmode: texture mode (bits 0-1), color in the high half (bit 2);
+	// texmode: texture mode (bits 0-1), color in the high half (bit 2),
+	// second texture added (bit 3);
 	// clip: the view window, in native pixels
 	void triangle(vertex const *v, rectangle const &clip, bool direct, u32 texture, u32 alpha, u32 texmode, u32 fog = 0);
 
