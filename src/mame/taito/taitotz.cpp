@@ -173,16 +173,26 @@ Notes:
 
 #include "emu.h"
 
+#include "taitotz_vk.h"
+
 #include "bus/ata/ataintf.h"
 #include "bus/ata/hdd.h"
 #include "cpu/powerpc/ppc.h"
+#include "cpu/mn10200/mn10200.h"
 #include "cpu/tlcs900/tmp95c063.h"
 #include "machine/nvram.h"
+#include "sound/zsg2.h"
 #include "video/poly.h"
 
+#include "emuopts.h"
+#include "fileio.h"
+#include "hires3d.h"
 #include "screen.h"
+#include "speaker.h"
+#include "vk3d.h"
 
 #include "corefloat.h"
+#include "multibyte.h"
 
 #include <algorithm>
 
@@ -209,7 +219,9 @@ Notes:
 #define LOG_VIDEO_MEM_UNK_RD        (1U << 15)
 #define LOG_VIDEO_MEM_UNK_WR        (1U << 16)
 #define LOG_VIDEO_MEM_UNK           (LOG_VIDEO_MEM_UNK_RD | LOG_VIDEO_MEM_UNK_WR)
-#define LOG_ALL                     (LOG_PPC_TLCS | LOG_VIDEO_REG | LOG_VIDEO_CHIP_UNK | LOG_DIRECT_FIFO | LOG_TNL_FIFO | LOG_RTC | LOG_VIDEO_MEM_UNK)
+#define LOG_SOUND                   (1U << 17)
+#define LOG_LAN                     (1U << 18)
+#define LOG_ALL                     (LOG_PPC_TLCS | LOG_VIDEO_REG | LOG_VIDEO_CHIP_UNK | LOG_DIRECT_FIFO | LOG_TNL_FIFO | LOG_RTC | LOG_VIDEO_MEM_UNK | LOG_SOUND | LOG_LAN)
 
 #define VERBOSE (0)
 
@@ -555,6 +567,7 @@ struct taitotz_polydata
 	int ambient_r, ambient_g, ambient_b;
 	int specular_r, specular_g, specular_b;
 	VECTOR3 light;
+	u32 fog;
 };
 
 class taitotz_renderer;
@@ -568,8 +581,12 @@ public:
 		m_maincpu(*this, "maincpu"),
 		m_iocpu(*this, "iocpu"),
 		m_work_ram(*this, "work_ram"),
-		m_mbox_ram(*this, "mbox_ram"),
 		m_ata(*this, "ata"),
+		m_soundcpu(*this, "soundcpu"),
+		m_zsg2(*this, "zsg2"),
+		m_zsg2_ram(*this, "zsg2"),
+		m_hdd_image(*this, "ata:0:hdd:image"),
+		m_config(*this, "CONFIG"),
 		m_scr_base(0),
 		m_hdd_serial_number(nullptr)
 	{
@@ -636,13 +653,18 @@ private:
 	required_device<ppc_device> m_maincpu;
 	required_device<tmp95c063_device> m_iocpu;
 	required_shared_ptr<u64> m_work_ram;
-	required_shared_ptr<u16> m_mbox_ram;
 	required_device<ata_interface_device> m_ata;
+	required_device<mn1020012a_device> m_soundcpu;
+	required_device<zsg2_device> m_zsg2;
+	required_region_ptr<u32> m_zsg2_ram;
+	optional_device<harddisk_image_device> m_hdd_image;
+	optional_ioport m_config;
 
 	std::unique_ptr<u32[]> m_screen_ram;
 	std::unique_ptr<u32[]> m_frame_ram;
 	std::unique_ptr<u32[]> m_texture_ram;
 	u32 m_video_unk_reg[0x10]{};
+	s64 m_last_flip = -1000;    // frame of the last frame buffer flip
 
 	u32 m_video_fifo_ptr = 0;
 	u32 m_video_ram_ptr = 0;
@@ -658,6 +680,96 @@ private:
 	u32 m_reg105 = 0;
 
 	std::unique_ptr<taitotz_renderer> m_renderer;
+
+	// mame3d -hires3d: the 3D drawn on the GPU at a higher resolution
+	std::unique_ptr<hires3d_output> m_hires;
+	std::unique_ptr<taitotz_vk> m_vk;
+
+	// fast HDD transfers: done here rather than by the I/O CPU
+	TIMER_CALLBACK_MEMBER(hdd_sector);
+	void hdd_start(bool write);
+	void hdd_ack();
+
+	enum : u8 { HDD_IDLE, HDD_READING, HDD_REPLIED };
+
+	// sound: the MN1020819 runs the sound program ("SOS") the I/O CPU
+	// uploads from the HDD; its undumped mask ROM is stood in for
+	void sound_mn_map(address_map &map) ATTR_COLD;
+	u8 snd_mbox_r(offs_t offset);
+	void snd_mbox_w(offs_t offset, u8 data);
+	u8 snd_mbox_mn_r(offs_t offset) { return m_snd_mbox[offset]; }
+	void snd_mbox_mn_w(offs_t offset, u8 data) { m_snd_mbox[offset] = data; }
+	void snd_zsg2_w(offs_t offset, u16 data, u16 mem_mask);
+	void snd_int8();
+	void snd_pulse(u8 status, int usec);
+	void snd_start_sos();
+	TIMER_CALLBACK_MEMBER(snd_pulse_cb);
+	TIMER_CALLBACK_MEMBER(ide_irq_cb);
+
+	enum : u8 { SND_IDLE, SND_KICK, SND_UPLOAD, SND_RUNNING };
+
+	bool m_real_sound = false;      // set by the games it is known to work with
+	u8 m_snd_mbox[0x1000]{};        // IDT7133 dual port RAM, TLCS <-> MN
+	u8 m_snd_state = SND_IDLE;
+	u8 m_snd_next_status = 0;
+	u8 m_snd_p3 = 0xff;
+	u16 m_zsg_wa_lo = 0;
+	u16 m_zsg_wa_hi = 0;
+	u16 m_zsg_wd_lo = 0;
+	bool m_fake_ide_irq = false;
+	emu_timer *m_snd_timer = nullptr;
+	emu_timer *m_ide_irq_timer = nullptr;
+
+	emu_timer *m_hdd_timer = nullptr;
+	u32 m_hdd_lba = 0;
+	u32 m_hdd_count = 0;
+	u16 m_hdd_reply = 0;
+	u8 m_hdd_state = HDD_IDLE;
+	bool m_hdd_resend = false;
+	bool m_hdd_write = false;
+
+	// IEEE1394 link layer controller, alone on the bus: no other cabinet
+	// is linked, so a bus reset only gives our own self-ID, and packets
+	// to other nodes go unanswered
+	u32 lnk_reg_r(int reg);
+	void lnk_reg_w(int reg, u32 data);
+	void lnk_update_irq();
+	void lnk_rx_push(u32 data);
+	void lnk_transmit();
+	TIMER_CALLBACK_MEMBER(lnk_bus_reset);
+	TIMER_CALLBACK_MEMBER(lnk_tx_done);
+	TIMER_CALLBACK_MEMBER(lnk_poll);
+	void lnk_net_send(u32 type, u32 const *data, u32 count);
+	void lnk_net_receive(u32 type, u32 const *data, u32 count);
+	void lnk_net_close();
+
+	u32 m_lnk_reg[0x40]{};
+	u32 m_lnk_int = 0;
+	u8 m_lnk_phy[16]{};
+	u32 m_lnk_rx[256]{};
+	u32 m_lnk_rx_rd = 0;
+	u32 m_lnk_rx_wr = 0;
+	u32 m_lnk_tx[256]{};
+	u32 m_lnk_tx_count = 0;
+	u8 m_lnk_ack = 0;
+	bool m_lnk_irq = false;
+	emu_timer *m_lnk_reset_timer = nullptr;
+	emu_timer *m_lnk_tx_timer = nullptr;
+
+	// the bus to a second machine, over TCP (-comm_localhost/-comm_localport
+	// listen, -comm_remotehost/-comm_remoteport connect)
+	enum : u32 { LNK_NET_HELLO = 1, LNK_NET_RESET, LNK_NET_PACKET };
+	bool m_lnk_net = false;
+	std::string m_lnk_localhost;
+	std::string m_lnk_remotehost;
+	std::unique_ptr<emu_file> m_lnk_line_rx;
+	std::unique_ptr<emu_file> m_lnk_line_tx;
+	std::vector<u8> m_lnk_inbuf;
+	u32 m_lnk_token = 0;
+	bool m_lnk_peer = false;    // the other machine is on the bus
+	u8 m_lnk_id = 0;            // physical ID of this node
+	attotime m_lnk_retry;
+	emu_timer *m_lnk_poll_timer = nullptr;
 };
 
 class taitotz_renderer : public poly_manager<float, taitotz_polydata, 6>
@@ -667,15 +779,14 @@ public:
 		: poly_manager<float, taitotz_polydata, 6>(state.machine()),
 			m_state(state)
 	{
-		m_fb = std::make_unique<bitmap_rgb32>(width, height);
-		m_zbuffer = std::make_unique<bitmap_ind32>(width, height);
+		// the render space from the display origin down: the game draws
+		// some views below the displayed lines and reads them back
+		m_fb = std::make_unique<bitmap_rgb32>(width, 512);
+		m_front = std::make_unique<bitmap_rgb32>(width, 512);
+		m_zbuffer = std::make_unique<bitmap_ind32>(width, 512);
 		m_texture = texram;
 		m_screen_ram = scrram;
 
-		m_diffuse_intensity = 224;
-		m_ambient_intensity = 32;
-		m_specular_intensity = 256;
-		m_specular_power = 20;
 
 		m_cliprect = m_state.m_screen->visible_area();
 
@@ -687,6 +798,11 @@ public:
 	float line_plane_intersection(const vertex_t *v1, const vertex_t *v2, PLANE cp);
 	int clip_polygon(const vertex_t *v, int num_vertices, PLANE cp, vertex_t *vout);
 	void setup_viewport(int x, int y, int width, int height, int center_x, int center_y);
+	void setup_viewport(int x, int y, int width, int height, int center_x, int center_y, float focus_x, float focus_y);
+	void set_view_reg(int reg, u32 data);
+	void set_light_reg(int reg, u32 data);
+	void set_fog(u32 data) { m_fog = data; }
+	void set_display_origin(int x, int y);
 	void draw_scanline_noz(s32 scanline, const extent_t &extent, const taitotz_polydata &extradata, int threadid);
 	void draw_scanline(s32 scanline, const extent_t &extent, const taitotz_polydata &extradata, int threadid);
 
@@ -697,11 +813,15 @@ public:
 
 	void render_tnl_object(u32 address, float scale, u8 alpha);
 
-	void draw(bitmap_rgb32 &bitmap, const rectangle &cliprect);
+	void draw(bitmap_rgb32 &bitmap, const rectangle &cliprect, bool flipping);
+	void end_frame();
+	void flip();
+	u16 read_pixel(int x, int y);
 	int direct_fifo_ptr() const { return m_direct_fifo_ptr; }
 
-	static float dot_product_vec3(VECTOR3 a, const VECTOR3 b);
-	static float clamp_pos(float v);
+	// -hires3d on the GPU: the triangles go there instead of being drawn
+	void set_vulkan(taitotz_vk *vk) { m_vk = vk; }
+
 	static u32 generate_texel_address(int iu, int iv);
 
 private:
@@ -718,20 +838,19 @@ private:
 	static constexpr bool ENABLE_LIGHTING = true;
 
 	taitotz_state &m_state;
+	taitotz_vk *m_vk = nullptr;
 	std::unique_ptr<bitmap_rgb32> m_fb;
+	std::unique_ptr<bitmap_rgb32> m_front;      // the frame shown, latched at the flips
 	std::unique_ptr<bitmap_ind32> m_zbuffer;
 	u32 *m_texture = nullptr;
 	u32 *m_screen_ram = nullptr;
 
 	rectangle m_cliprect;
+	bool m_offscreen = false;   // the window is below the displayed lines
 
 	PLANE m_clip_plane[6]{};
 	float m_matrix[4][3]{};
 
-	float m_diffuse_intensity = 0;
-	float m_ambient_intensity = 0;
-	float m_specular_intensity = 0;
-	float m_specular_power = 0;
 
 	int m_ambient_r = 0;
 	int m_ambient_g = 0;
@@ -743,12 +862,26 @@ private:
 	int m_specular_g = 0;
 	int m_specular_b = 0;
 
+	void update_view();
+
 	float m_vp_center_x = 0;
 	float m_vp_center_y = 0;
-	float m_vp_focus = 0;
-	float m_vp_x = 0;
-	float m_vp_y = 0;
-	float m_vp_mul = 0;
+	float m_vp_focus_x = 0;
+	float m_vp_focus_y = 0;
+
+	// fog register 0x10000103
+	u32 m_fog = 0;
+
+	// light registers 0x10000100-0x10000102: direction, diffuse and ambient colors
+	u32 m_light_reg[3]{};
+	float m_light_dir[3] = { 0.0f, 0.0f, -1.0f };
+	float m_light_diffuse[3] = { 1.0f, 1.0f, 1.0f };
+	float m_light_ambient[3] = { 0.25f, 0.25f, 0.25f };
+
+	// view registers 0x100-0x102 and where the display starts in the render space
+	u32 m_view_reg[3]{};
+	int m_disp_x = 0;
+	int m_disp_y = 0;
 
 	u32 m_reg_100 = 0;
 	u32 m_reg_101 = 0;
@@ -763,7 +896,6 @@ private:
 	int m_direct_fifo_ptr = 0;
 	int m_direct_fifo_block_count = 0;
 
-	static const float DOT3_TEX_TABLE[32];
 };
 
 void taitotz_state::dump_video_ram()
@@ -810,33 +942,30 @@ void taitotz_state::video_start()
 
 	m_renderer = std::make_unique<taitotz_renderer>(*this, width, height, m_screen_ram.get(), m_texture_ram.get());
 
+	// -hires3d: the 3D on the GPU unless -hires3d_renderer is software (the
+	// software renderer then stays at the native resolution); also at the
+	// native resolution with -hires3d_renderer vulkan
+	m_hires = std::make_unique<hires3d_output>(*m_screen);
+	char const *const renderer = machine().options().value(OPTION_HIRES3D_RENDERER);
+	if (((m_hires->scale() > 1) && (strcmp(renderer, "software") != 0)) || !strcmp(renderer, "vulkan"))
+	{
+		std::string error;
+		m_vk = taitotz_vk::create(m_hires->scale(), width, height, m_texture_ram.get(), error);
+		if (m_vk)
+		{
+			osd_printf_verbose("taitotz: hires3d drawn with Vulkan on %s\n", m_vk->device_name());
+			m_renderer->set_vulkan(m_vk.get());
+		}
+		else
+			osd_printf_verbose("taitotz: hires3d not available (%s)\n", error);
+	}
+
 	if (ENABLE_DEBUG_RAM)
 	{
 		machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate(&taitotz_state::dump_video_ram, this));
 	}
 
 	m_video_reg = 0;
-}
-
-const float taitotz_renderer::DOT3_TEX_TABLE[32] =
-{
-	-0.500000f, -0.466666f, -0.433333f, -0.400000f, -0.366666f, -0.333333f, -0.300000f, -0.266666f,
-	-0.233333f, -0.200000f, -0.166666f, -0.133333f, -0.100000f, -0.066666f, -0.033333f, -0.000000f,
-	 0.000000f,  0.033333f,  0.066666f,  0.100000f,  0.133333f,  0.166666f,  0.200000f,  0.233333f,
-	 0.266666f,  0.300000f,  0.333333f,  0.366666f,  0.400000f,  0.433333f,  0.466666f,  0.500000f,
-};
-
-float taitotz_renderer::dot_product_vec3(VECTOR3 a, const VECTOR3 b)
-{
-	return (a[0] * b[0]) + (a[1] * b[1]) + (a[2] * b[2]);
-}
-
-float taitotz_renderer::clamp_pos(float v)
-{
-	if (v < 0.0f)
-		return 0.0f;
-	else
-		return v;
 }
 
 u32 taitotz_renderer::generate_texel_address(int iu, int iv)
@@ -913,6 +1042,30 @@ void taitotz_renderer::draw_scanline_noz(s32 scanline, const extent_t &extent, c
 	}
 }
 
+/*
+    Fog, video register 0x10000103
+    x------- -------- -------- --------  enable
+    -xxxxxxx xxxxxxxx -------- --------  fog color, RGB555
+    -------- -------- ---xxxxx --------  density
+    -------- -------- -------- ---xxxxx  start
+    amount = 1 - 2^(-1.66 * max(density / 507904 * z - start / 31, 0)), z the
+    view depth; the additive polygons go toward black
+*/
+static inline void apply_fog(s32 &r, s32 &g, s32 &b, float z, u32 fog, bool to_black)
+{
+	if (!BIT(fog, 31))
+		return;
+	float const x = ((fog >> 8) & 0x1f) / 507904.0f;
+	float const y = -float(fog & 0x1f) / 31.0f;
+	float const amount = 1.0f - exp2f(-1.66015f * std::max(x * z + y, 0.0f));
+	s32 const fr = to_black ? 0 : ((fog >> 26) & 0x1f) << 3;
+	s32 const fg = to_black ? 0 : ((fog >> 21) & 0x1f) << 3;
+	s32 const fb = to_black ? 0 : ((fog >> 16) & 0x1f) << 3;
+	r = s32(r + (fr - r) * amount);
+	g = s32(g + (fg - g) * amount);
+	b = s32(b + (fb - b) * amount);
+}
+
 void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const taitotz_polydata &extradata, int threadid)
 {
 	u32 *const fb = &m_fb->pix(scanline);
@@ -937,13 +1090,18 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 	u32 alpha_enable = extradata.alpha & 0x80;
 	bool addblend = extradata.addblend;
 
-	VECTOR3 view = { -0.0f, -0.0f, -1.0f };
-
-	// TODO: these might get swapped around, the color texture doesn't always seem to be tex0
-	static constexpr int TEX_SHIFTS[4][2] = { { 16, 0 }, { 16, 0 }, { 16, 0 }, { 16, 0 } };
+	// the two 16-bit halves of a texel:
+	// mode 0: color in the low half (road, terrain)
+	// mode 1: translucency levels in the high half, color in the low half
+	// mode 2: additive, color in the high half
+	// mode 3: color in the low half, an environment map in the high half
+	//         (sampled with reflection coordinates, not emulated yet)
+	static constexpr int TEX_SHIFTS[4][2] = { { 0, 16 }, { 16, 0 }, { 16, 0 }, { 0, 16 } };
 	int texmode = extradata.flags & 3;
 	int tex0_shift = TEX_SHIFTS[texmode][0];
 	int tex1_shift = TEX_SHIFTS[texmode][1];
+	if (BIT(extradata.flags, 2))
+		std::swap(tex0_shift, tex1_shift);
 	for (int x = extent.startx; x < extent.stopx; x++)
 	{
 		if (ooz > zb[x])
@@ -958,7 +1116,8 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 
 			u32 texel = texram[addr];
 			u32 texel0 = (texel >> tex0_shift) & 0xffff;
-			if (!(texel0 & 0x8000))
+			u32 const mask = BIT(extradata.flags, 2) ? texel : texel0;
+			if (!(mask & 0x8000))
 			{
 				// extract texel0 RGB
 				s32 r0 = (texel0 & 0x7c00) >> 7;
@@ -967,50 +1126,11 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 
 				if (ENABLE_LIGHTING)
 				{
-					// fetch texture1 and apply normal map
-					u32 texel1 = (texel >> tex1_shift) & 0xffff;
-
-					const float bumpx = DOT3_TEX_TABLE[(texel1 & 0x7c00) >> 10];
-					const float bumpy = DOT3_TEX_TABLE[(texel1 & 0x03e0) >>  5];
-					const float bumpz = DOT3_TEX_TABLE[(texel1 & 0x001f)];
-
-					// FIXME!!! the normal needs to be in tangent-space so the bump normal can be applied!!!
-					VECTOR3 normal;
-					normal[0] = nx + bumpx;
-					normal[1] = ny + bumpy;
-					normal[2] = nz + bumpz;
-
-					// normalize
-					float l = 1.0f / sqrtf(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
-					normal[0] *= l;
-					normal[1] *= l;
-					normal[2] *= l;
-
-					// calculate per-pixel lighting
-					float dot = dot_product_vec3(normal, extradata.light);
-
-					// calculate half-angle vector for specular
-					VECTOR3 half;
-					half[0] = extradata.light[0] + view[0];
-					half[1] = extradata.light[1] + view[1];
-					half[2] = extradata.light[2] + view[2];
-					// normalize it
-					l = 1.0f / sqrtf(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
-					half[0] *= l;
-					half[1] *= l;
-					half[2] *= l;
-
-					// calculate specularity
-					const s32 specular = (s32)(pow(clamp_pos(dot_product_vec3(normal, half)), m_specular_power) * m_specular_intensity);
-					const s32 intensity = (s32)(dot * m_diffuse_intensity);
-
-					// apply lighting
-					r0 = ((r0 * intensity * extradata.diffuse_r) >> 16) + ((r0 * extradata.ambient_r) >> 8) + ((specular * extradata.specular_r) >> 8);
-					g0 = ((g0 * intensity * extradata.diffuse_g) >> 16) + ((g0 * extradata.ambient_g) >> 8) + ((specular * extradata.specular_g) >> 8);
-					b0 = ((b0 * intensity * extradata.diffuse_b) >> 16) + ((b0 * extradata.ambient_b) >> 8) + ((specular * extradata.specular_b) >> 8);
-					r0 = std::clamp(r0, 0, 255);
-					g0 = std::clamp(g0, 0, 255);
-					b0 = std::clamp(b0, 0, 255);
+					// only mode 3 is lit: the normal parameters carry the
+					// per-vertex light (ambient + diffuse) of each component
+					r0 = std::clamp(s32(r0 * nx), 0, 255);
+					g0 = std::clamp(s32(g0 * ny), 0, 255);
+					b0 = std::clamp(s32(b0 * nz), 0, 255);
 				}
 
 				// texture alpha mask
@@ -1026,6 +1146,8 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 
 					if (!(texel1 & 0x8000))
 					{
+						apply_fog(r0, g0, b0, z, extradata.fog, true);
+
 						s32 sr = (fb[x] >> 16) & 0xff;
 						s32 sg = (fb[x] >>  8) & 0xff;
 						s32 sb = fb[x] & 0xff;
@@ -1053,6 +1175,7 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 					s32 r1 = (texel1 & 0x7c00) >> 7;
 					s32 g1 = (texel1 & 0x03e0) >> 2;
 					s32 b1 = (texel1 & 0x001f) << 3;
+					apply_fog(r1, g1, b1, z, extradata.fog, false);
 
 					s32 sr = (fb[x] >> 16) & 0xff;
 					s32 sg = (fb[x] >>  8) & 0xff;
@@ -1071,6 +1194,7 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 					s32 r0 = (texel0 & 0x7c00) >> 7;
 					s32 g0 = (texel0 & 0x03e0) >> 2;
 					s32 b0 = (texel0 & 0x001f) << 3;
+					apply_fog(r0, g0, b0, z, extradata.fog, false);
 
 					// write to framebuffer
 					fb[x] = 0xff000000 | (r0 << 16) | (g0 << 8) | b0;
@@ -1078,18 +1202,7 @@ void taitotz_renderer::draw_scanline(s32 scanline, const extent_t &extent, const
 				else
 				{
 					// polygon alpha blending
-
-					// fetch texture1
-					u32 texel1 = (texel >> tex1_shift) & 0xffff;
-					s32 r1 = (texel1 & 0x7c00) >> 7;
-					s32 g1 = (texel1 & 0x03e0) >> 2;
-					s32 b1 = (texel1 & 0x001f) << 3;
-
-					r0 = std::clamp(r0 + r1, 0, 255);
-					g0 = std::clamp(g0 + g1, 0, 255);
-					b0 = std::clamp(b0 + b1, 0, 255);
-
-					if (!(texel1 & 0x8000))
+					apply_fog(r0, g0, b0, z, extradata.fog, false);
 					{
 						if (addblend)
 						{
@@ -1207,18 +1320,113 @@ int taitotz_renderer::clip_polygon(const vertex_t *v, int num_vertices, PLANE cp
 	return clip_verts;
 }
 
+/*
+    View registers (command 0 register writes)
+    0x100: -------- xxxxxxxx -------- --------  X projection scale, 32 / tan(horizontal fov / 2)
+           -------- -------- -------- xxxxxxxx  Y projection scale, 32 / tan(vertical fov / 2)
+    0x101: -------x xxxxxxxx -------- --------  half width of the view window
+           -------- -------- -------x xxxxxxxx  half height
+    0x102: -------x xxxxxxxx -------- --------  window center X, in the render space
+           -------- -------- -------x xxxxxxxx  window center Y
+    The display shows the render space from the origin in video register
+    0x20000004 (batlgear: line 64); a window outside it (batlgear's mirror,
+    at Y 480) is not seen.
+*/
+void taitotz_renderer::set_view_reg(int reg, u32 data)
+{
+	m_view_reg[reg] = data;
+	update_view();
+}
+
+/*
+    Light registers (command 1 register writes)
+    0x10000100: -------x xxxxxxxx -------- --------  light direction X (signed, /127)
+                -------- -------- -------x xxxxxxxx  light direction Y (signed, /127)
+    0x10000101: -------- -------x -------- --------  direction Z negative
+                -------- -------- -------- -xxxxxxx  light direction Z (/127)
+    0x10000102: -xxxxxxx xxxxxxxx -------- --------  diffuse color, RGB555
+                -------- -------- -xxxxxxx xxxxxxxx  ambient color, RGB555
+    A lit polygon gets color * (ambient + diffuse * max(0, N.L) * 224/256).
+*/
+void taitotz_renderer::set_light_reg(int reg, u32 data)
+{
+	m_light_reg[reg] = data;
+
+	auto s9 = [] (u32 v) { return float(util::sext(v & 0x1ff, 9)); };
+	float x = s9(m_light_reg[0] >> 16);
+	float y = s9(m_light_reg[0]);
+	float z = float(m_light_reg[1] & 0x7f);
+	if (BIT(m_light_reg[1], 16))
+		z = -z;
+	float const len = sqrtf(x * x + y * y + z * z);
+	if (len > 0.0f)
+	{
+		m_light_dir[0] = x / len;
+		m_light_dir[1] = y / len;
+		m_light_dir[2] = z / len;
+	}
+
+	u32 const diffuse = m_light_reg[2] >> 16;
+	u32 const ambient = m_light_reg[2];
+	for (int c = 0; c < 3; c++)
+	{
+		int const shift = 10 - c * 5;
+		m_light_diffuse[c] = ((diffuse >> shift) & 0x1f) / 31.0f;
+		m_light_ambient[c] = ((ambient >> shift) & 0x1f) / 31.0f;
+	}
+}
+
+void taitotz_renderer::set_display_origin(int x, int y)
+{
+	if (x != m_disp_x || y != m_disp_y)
+	{
+		m_disp_x = x;
+		m_disp_y = y;
+		update_view();
+	}
+}
+
+void taitotz_renderer::update_view()
+{
+	int const half_w = (m_view_reg[1] >> 16) & 0x1ff;
+	int const half_h = m_view_reg[1] & 0x1ff;
+	if (half_w == 0 || half_h == 0)
+	{
+		setup_viewport(0, 0, 256, 192, 256, 192);
+		return;
+	}
+
+	int const center_x = ((m_view_reg[2] >> 16) & 0x1ff) - m_disp_x;
+	int const center_y = (m_view_reg[2] & 0x1ff) - m_disp_y;
+	int const scale_x = (m_view_reg[0] >> 16) & 0xff;
+	int const scale_y = m_view_reg[0] & 0xff;
+
+	setup_viewport(center_x - half_w, center_y - half_h, half_w, half_h, center_x, center_y,
+			scale_x ? half_w * scale_x / 32.0f : 512.0f, scale_y ? half_h * scale_y / 32.0f : 512.0f);
+}
+
 void taitotz_renderer::setup_viewport(int x, int y, int width, int height, int center_x, int center_y)
+{
+	setup_viewport(x, y, width, height, center_x, center_y, width * 2.0f, width * 2.0f);
+}
+
+void taitotz_renderer::setup_viewport(int x, int y, int width, int height, int center_x, int center_y, float focus_x, float focus_y)
 {
 	m_vp_center_x = center_x;
 	m_vp_center_y = center_y;
-	m_vp_focus = width * 2;
-	m_vp_mul = 512.0f / m_vp_focus;
-	m_vp_x = x;
-	m_vp_y = y;
+	m_vp_focus_x = focus_x;
+	m_vp_focus_y = focus_y;
+
+	// the triangles are kept to the window
+	rectangle const window(center_x - width, center_x + width - 1, center_y - height, center_y + height - 1);
+	m_cliprect = window & m_fb->cliprect();
+	m_offscreen = (window & m_state.m_screen->visible_area()).empty();
+	if (m_cliprect.empty())
+		m_cliprect.set(0, -1, 0, -1);
 
 	// set up clip planes
-	float angleh =  atan2(width, m_vp_focus) - 0.0001;
-	float anglev =  atan2(height, m_vp_focus) - 0.0001;
+	float angleh =  atan2(width, focus_x) - 0.0001;
+	float anglev =  atan2(height, focus_y) - 0.0001;
 	float sh = sin(angleh);
 	float sv = sin(anglev);
 	float ch = cos(angleh);
@@ -1265,8 +1473,6 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 	int index = 0;
 	do
 	{
-		taitotz_polydata &extra = object_data().next();
-
 		int num_verts;
 
 		//m_state.machine().logerror("Value at %08x: %08x\n", (address + index) << 2, src[index]);
@@ -1281,6 +1487,9 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 
 		int texture = src[index] & 0x7ff;
 		int tex_switch = (src[index+3] >> 26) & 0x3;
+		// mode 0: the color in the high half of the texels, the transparency
+		// still in the low half (the start line banner)
+		bool const upper = BIT(src[index+2], 30) && (tex_switch == 0);
 		bool addblend = false;//!BIT(src[index+2], 26);
 
 		index += 4;
@@ -1314,9 +1523,18 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 			v[i].y          = (px * m_matrix[0][1]) + (py * m_matrix[1][1]) + (pz * m_matrix[2][1]) + m_matrix[3][1];
 			v[i].p[POLY_Z]  = (px * m_matrix[0][2]) + (py * m_matrix[1][2]) + (pz * m_matrix[2][2]) + m_matrix[3][2];
 
-			v[i].p[POLY_NX] = (nx * m_matrix[0][0]) + (ny * m_matrix[1][0]) + (nz * m_matrix[2][0]);
-			v[i].p[POLY_NY] = (nx * m_matrix[0][1]) + (ny * m_matrix[1][1]) + (nz * m_matrix[2][1]);
-			v[i].p[POLY_NZ] = (nx * m_matrix[0][2]) + (ny * m_matrix[1][2]) + (nz * m_matrix[2][2]);
+			// light: the vertex normal turned to the view, and the light of
+			// video registers 0x10000100-0x10000102
+			float tnx = (nx * m_matrix[0][0]) + (ny * m_matrix[1][0]) + (nz * m_matrix[2][0]);
+			float tny = (nx * m_matrix[0][1]) + (ny * m_matrix[1][1]) + (nz * m_matrix[2][1]);
+			float tnz = (nx * m_matrix[0][2]) + (ny * m_matrix[1][2]) + (nz * m_matrix[2][2]);
+			float const len = sqrtf(tnx * tnx + tny * tny + tnz * tnz);
+			float dot = 0.0f;
+			if (len > 0.0f)
+				dot = std::max(0.0f, (tnx * m_light_dir[0] + tny * m_light_dir[1] + tnz * m_light_dir[2]) / len) * (224.0f / 256.0f);
+			v[i].p[POLY_NX] = m_light_ambient[0] + dot * m_light_diffuse[0];
+			v[i].p[POLY_NY] = m_light_ambient[1] + dot * m_light_diffuse[1];
+			v[i].p[POLY_NZ] = m_light_ambient[2] + dot * m_light_diffuse[2];
 
 			index += 4;
 		}
@@ -1332,17 +1550,35 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 		for (int i=0; i < num_verts; i++)
 		{
 			float ooz = 1.0f / v[i].p[POLY_Z];
-			v[i].x = (((v[i].x * ooz) * m_vp_focus) * m_vp_mul) + m_vp_center_x;
-			v[i].y = (((v[i].y * ooz) * m_vp_focus) * m_vp_mul) + m_vp_center_y;
+			v[i].x = ((v[i].x * ooz) * m_vp_focus_x) + m_vp_center_x;
+			v[i].y = ((v[i].y * ooz) * m_vp_focus_y) + m_vp_center_y;
 			v[i].p[POLY_Z] = ooz;
 			v[i].p[POLY_U] *= ooz;
 			v[i].p[POLY_V] *= ooz;
 		}
 
+		if (m_vk && !m_offscreen)
+		{
+			for (int i = 2; i < num_verts; i++)
+			{
+				taitotz_vk::vertex tv[3];
+				vertex_t const *const src_v[3] = { &v[0], &v[i - 1], &v[i] };
+				for (int j = 0; j < 3; j++)
+				{
+					tv[j].x = src_v[j]->x;
+					tv[j].y = src_v[j]->y;
+					std::copy_n(src_v[j]->p.begin(), 6, tv[j].p);
+				}
+				m_vk->triangle(tv, m_cliprect, false, texture, alpha, tex_switch | (upper ? 4 : 0), m_fog);
+			}
+			continue;
+		}
+
+		taitotz_polydata &extra = object_data().next();
 		extra.texture = texture;
 		extra.alpha = alpha;
 		extra.addblend = addblend;
-		extra.flags = tex_switch;
+		extra.flags = tex_switch | (upper ? 4 : 0);
 		extra.diffuse_r = 0xff;
 		extra.diffuse_g = 0xff;
 		extra.diffuse_b = 0xff;
@@ -1355,6 +1591,7 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 		extra.light[0] = 0.0f;
 		extra.light[1] = 0.0f;
 		extra.light[2] = -1.0f;
+		extra.fog = m_fog;
 
 		for (int i = 2; i < num_verts; i++)
 		{
@@ -1364,13 +1601,49 @@ void taitotz_renderer::render_tnl_object(u32 address, float scale, u8 alpha)
 	while (!end);
 }
 
-void taitotz_renderer::draw(bitmap_rgb32 &bitmap, const rectangle &cliprect)
+void taitotz_renderer::draw(bitmap_rgb32 &bitmap, const rectangle &cliprect, bool flipping)
 {
 	wait();
+	if (flipping)
+	{
+		copybitmap(bitmap, *m_front, 0, 0, 0, 0, cliprect);
+		return;
+	}
 	copybitmap(bitmap, *m_fb, 0, 0, 0, 0, cliprect);
+	end_frame();
+}
 
+// the game is done drawing a frame: it is shown until the next flip, and
+// the next one is drawn into a cleared frame buffer
+void taitotz_renderer::flip()
+{
+	wait();
+	if (m_vk)
+		m_vk->flip();
+	else
+		copybitmap(*m_front, *m_fb, 0, 0, 0, 0, m_fb->cliprect());
+	m_fb->fill(0);
 	float zvalue = 0.0f;
-	m_zbuffer->fill(*(int*)&zvalue, cliprect);
+	m_zbuffer->fill(*(int*)&zvalue);
+}
+
+void taitotz_renderer::end_frame()
+{
+	wait();
+	float zvalue = 0.0f;
+	m_zbuffer->fill(*(int*)&zvalue);
+}
+
+// a frame buffer pixel at (x, y) of the render space, RGB555
+u16 taitotz_renderer::read_pixel(int x, int y)
+{
+	wait();
+	x -= m_disp_x;
+	y = (y - m_disp_y) & 0x1ff;
+	if (x < 0 || x >= m_fb->width() || y >= m_fb->height())
+		return 0;
+	rgb_t const p = m_fb->pix(y, x);
+	return ((p.r() >> 3) << 10) | ((p.g() >> 3) << 5) | (p.b() >> 3);
 }
 
 void taitotz_renderer::push_tnl_fifo(u32 data)
@@ -1414,7 +1687,6 @@ void taitotz_renderer::process_direct_verts(const u32 *header, const u32 *vert_d
 		return;
 
 	vertex_t v[8];
-	taitotz_polydata &extra = object_data().next();
 
 	char printbuf[1024];
 	int bufpos = 0;
@@ -1426,10 +1698,11 @@ void taitotz_renderer::process_direct_verts(const u32 *header, const u32 *vert_d
 	int index = 0;
 	for (int i = 0; i < num_verts; i++, index += 4)
 	{
-		v[i].x = (vert_data[index] >> 16) & 0xffff;
-		v[i].y = vert_data[index] & 0xffff;
-		v[i].p[POLY_U] = (vert_data[index + 2] >> 20) & 0xfff;
-		v[i].p[POLY_V] = (vert_data[index + 2] >> 4) & 0xfff;
+		v[i].x = s16(vert_data[index] >> 16) - m_disp_x;
+		v[i].y = s16(vert_data[index]) - m_disp_y;
+		// signed 8-bit texel coordinates
+		v[i].p[POLY_U] = s8(vert_data[index + 2] >> 20);
+		v[i].p[POLY_V] = s8(vert_data[index + 2] >> 4);
 		//u16 z = m_direct_fifo[index+1] & 0xffff;
 		if (false)
 		{
@@ -1449,7 +1722,28 @@ void taitotz_renderer::process_direct_verts(const u32 *header, const u32 *vert_d
 		m_state.machine().logerror("%s\n", printbuf);
 	}
 
-	extra.texture = m_direct_fifo[1] & 0x7ff;
+	if (m_vk && !m_offscreen)
+	{
+		for (int i = 2; i < num_verts; i++)
+		{
+			taitotz_vk::vertex tv[3];
+			vertex_t const *const src_v[3] = { &v[0], &v[i - 1], &v[i] };
+			for (int j = 0; j < 3; j++)
+			{
+				tv[j].x = src_v[j]->x;
+				tv[j].y = src_v[j]->y;
+				tv[j].p[0] = 0.0f;
+				tv[j].p[1] = src_v[j]->p[POLY_U];
+				tv[j].p[2] = src_v[j]->p[POLY_V];
+				tv[j].p[3] = tv[j].p[4] = tv[j].p[5] = 0.0f;
+			}
+			m_vk->triangle(tv, m_cliprect, true, header[1] & 0x7ff, header[0] & 0xff, 0);
+		}
+		return;
+	}
+
+	taitotz_polydata &extra = object_data().next();
+	extra.texture = header[1] & 0x7ff;
 	extra.alpha = header[0] & 0xff;
 	extra.addblend = false;//!BIT(header[2], 2);
 
@@ -1513,7 +1807,52 @@ void taitotz_renderer::push_direct_poly_fifo(u32 data)
 
 u32 taitotz_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	m_renderer->draw(bitmap, cliprect);
+	// the game flips between two frame buffers when it is done drawing a
+	// frame (not at each frame when it is late); the depth is cleared at
+	// the flips, otherwise at each frame
+	bool const flipping = (screen.frame_number() - m_last_flip) <= 30;
+
+	if (m_vk)
+	{
+		// the views below the displayed lines (only read back by the game)
+		// are still drawn in software
+		if (!flipping)
+			m_renderer->end_frame();
+
+		// on the GPU: the 3D with the 2D layer over it, the frame shown from
+		// the read-back memory; without a display (-video none), sampled
+		// into the native bitmap
+		bitmap_rgb32 *frame = nullptr;
+		if (m_vk->update(&m_screen_ram[m_scr_base], cliprect, screen.visible_area(), frame, flipping, m_video_unk_reg[9]))
+		{
+			if (frame && m_hires->active())
+			{
+				m_hires->use_frame(*frame, [this] () { if (m_vk) m_vk->frame_ready(); }, m_vk->shared_texture(frame));
+				m_hires->frame_done(cliprect);
+			}
+			else if (frame)
+			{
+				hires3d_output::read_gpu_texture(frame->raw_pixptr(0));
+				m_vk->frame_ready();
+				int const scale = m_hires->scale();
+				for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+				{
+					u32 const *const src = &frame->pix(y * scale);
+					u32 *const dst = &bitmap.pix(y);
+					for (int x = cliprect.left(); x <= cliprect.right(); x++)
+						dst[x] = src[x * scale];
+				}
+			}
+			return 0;
+		}
+
+		// the GPU failed: software from the next frame on
+		osd_printf_warning("taitotz: Vulkan failed, the 3D continues in software\n");
+		m_renderer->set_vulkan(nullptr);
+		m_vk.reset();
+	}
+
+	m_renderer->draw(bitmap, cliprect, flipping);
 
 	u16 const *screen_src = (u16*)&m_screen_ram[m_scr_base];
 
@@ -1523,7 +1862,8 @@ u32 taitotz_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, co
 		for (int i = 0; i < 512; i++)
 		{
 			u16 p = *screen_src++;
-			if (p & 0x8000)     // draw 2D framebuffer if there's an opaque pixel
+			// opaque pixels, but for the key color of video register 0x20000009 if its bit 15 is set
+			if ((p & 0x8000) && !(BIT(m_video_unk_reg[9], 15) && (p & 0x7fff) == (m_video_unk_reg[9] & 0x7fff)))
 			{
 				int r = ((p >> 10) & 0x1f) << (3 + 16);
 				int g = ((p >> 5) & 0x1f) << (3 + 8);
@@ -1584,7 +1924,11 @@ u32 taitotz_state::video_mem_r(u32 address)
 	}
 	else if (address >= 0x1800000 && address < 0x1880000)
 	{
-		return m_frame_ram[address - 0x1800000];
+		// the frame buffers, 512 x 512 words each (bit 9 of the line selects
+		// the buffer): read from the rendered frame, RGB555 in the low bits
+		// (batlgear copies its rear view mirror to the 2D layer this way)
+		u32 const offs = address - 0x1800000;
+		return m_renderer->read_pixel(offs & 0x1ff, (offs >> 9) & 0x1ff);
 	}
 	else
 	{
@@ -1601,6 +1945,8 @@ void taitotz_state::video_mem_w(u32 address, u32 data)
 	}
 	else if (address >= 0x1000000 && address < 0x1800000)
 	{
+		if (m_vk)
+			m_vk->texture_written(address - 0x1000000);
 		m_texture_ram[address - 0x1000000] = data;
 	}
 	else if (address >= 0x1800000 && address < 0x1880000)
@@ -1685,6 +2031,14 @@ void taitotz_state::video_reg_w(u32 reg, u32 data)
 		{
 			// This register gets spammed a lot. VB IRQ ack or buffer swap?
 		}
+		else if (reg >= 0x10000100 && reg <= 0x10000102)
+		{
+			m_renderer->set_light_reg(reg - 0x10000100, data);
+		}
+		else if (reg == 0x10000103)
+		{
+			m_renderer->set_fog(data);
+		}
 		else
 		{
 			LOGMASKED(LOG_VIDEO_REG_1_WR, "%s: video_reg_w: reg %08x = %08x\n", machine().describe_context(), reg, data);
@@ -1696,7 +2050,19 @@ void taitotz_state::video_reg_w(u32 reg, u32 data)
 		int subreg = reg & 0xfffffff;
 		if (subreg < 0x10)
 		{
+			u32 const old = m_video_unk_reg[subreg];
 			m_video_unk_reg[subreg] = data;
+			if (subreg == 4)    // display origin in the render space; bit 9 flips between the frame buffers
+			{
+				if (BIT(data ^ old, 9))
+				{
+					m_renderer->flip();
+					m_last_flip = m_screen->frame_number();
+				}
+				m_renderer->set_display_origin(0, data & 0x1ff);
+			}
+			else if (subreg == 5)   // 2D layer base, in 0x10000 word units (batlgear: 0x1c07)
+				m_scr_base = ((data >> 8) & 0x1f) << 16;
 			LOGMASKED(LOG_VIDEO_REG_2_WR, "%s: video_reg_w: subreg %08x = %08x\n", machine().describe_context(), reg, data);
 		}
 		else
@@ -1705,6 +2071,12 @@ void taitotz_state::video_reg_w(u32 reg, u32 data)
 		}
 		break;
 	}
+	case 0x0:
+		if (reg >= 0x100 && reg <= 0x102)
+			m_renderer->set_view_reg(reg - 0x100, data);
+		else
+			LOGMASKED(LOG_VIDEO_REG_UNK_WR, "%s: video_reg_w: unknown reg %08x = %08x\n", machine().describe_context(), reg, data);
+		break;
 	case 0x3:       // Draw 16x16 tile
 		draw_tile((data >> 12) & 0xfff, data & 0xfff);
 		break;
@@ -1911,18 +2283,321 @@ void taitotz_state::video_fifo_w(offs_t offset, u64 data, u64 mem_mask)
 	}
 }
 
-u64 taitotz_state::ieee1394_r(offs_t offset, u64 mem_mask)
+/*
+    IEEE1394 link layer, 32-bit registers (byte offsets):
+    0x04 control        0x08 node address (0x8000ffc0 | physical ID)
+    0x0c FIFO/link reset, self clearing
+    0x1c TX status: bit 24 busy, bits 8-13 ack code of the last packet
+    0x20 PHY access: 0x2000|reg<<8 reads (0x4000 set when done, data in
+         bits 0-7), 0x1000|reg<<8|data writes
+    0x40 TX FIFO        0x44 RX FIFO        0x50 bit 2 RX FIFO empty
+    0x54 interrupt status, write 1 to clear: 0x4000 bus reset, 0x00800000
+         TX done, 0x00100000 RX packet, 0x400 tcode error, 0x800 ack error
+    0x5c write 1 to send the packet in the TX FIFO
+    The interrupt goes to TLCS INT1, which passes it to the PPC (0x3010).
+*/
+u32 taitotz_state::lnk_reg_r(int reg)
 {
-	if (offset == 4)
+	switch (reg)
 	{
-		return ~0ULL;
+		case 0x0c / 4: return 0;
+		case 0x1c / 4: return m_lnk_ack << 8;
+		case 0x44 / 4:
+		{
+			if (m_lnk_rx_rd == m_lnk_rx_wr)
+				return 0;
+			u32 data = m_lnk_rx[m_lnk_rx_rd & 0xff];
+			if (!machine().side_effects_disabled())
+				m_lnk_rx_rd++;
+			return data;
+		}
+		case 0x50 / 4: return (m_lnk_reg[reg] & ~4) | (m_lnk_rx_rd == m_lnk_rx_wr ? 4 : 0);
+		case 0x54 / 4: return m_lnk_int;
+		default: return m_lnk_reg[reg];
+	}
+}
+
+void taitotz_state::lnk_reg_w(int reg, u32 data)
+{
+	switch (reg)
+	{
+		case 0x0c / 4:
+			if (data & 1)
+				m_lnk_tx_count = 0;
+			if (data & 0x40)
+				m_lnk_rx_rd = m_lnk_rx_wr;
+			break;
+
+		case 0x20 / 4:
+		{
+			int phyreg = (data >> 8) & 0xf;
+			if (data & 0x2000)
+			{
+				m_lnk_reg[reg] = 0x4000 | (phyreg << 8) | m_lnk_phy[phyreg];
+			}
+			else if (data & 0x1000)
+			{
+				m_lnk_reg[reg] = data & 0xfff;
+				if (phyreg == 1 && (data & 0x40))
+				{
+					m_lnk_reset_timer->adjust(attotime::from_usec(200));
+					lnk_net_send(LNK_NET_RESET, nullptr, 0);
+				}
+				if (phyreg != 0)
+					m_lnk_phy[phyreg] = data & (phyreg == 1 ? 0xbf : 0xff);
+			}
+			break;
+		}
+
+		case 0x40 / 4:
+			if (m_lnk_tx_count < std::size(m_lnk_tx))
+				m_lnk_tx[m_lnk_tx_count++] = data;
+			break;
+
+		case 0x54 / 4:
+			m_lnk_int &= ~data;
+			lnk_update_irq();
+			break;
+
+		case 0x5c / 4:
+			if (data & 1)
+				lnk_transmit();
+			break;
+
+		default:
+			m_lnk_reg[reg] = data;
+			break;
+	}
+}
+
+void taitotz_state::lnk_update_irq()
+{
+	bool irq = m_lnk_int != 0;
+	if (irq != m_lnk_irq)
+	{
+		m_lnk_irq = irq;
+		m_iocpu->set_input_line(TLCS900_INT1, irq ? ASSERT_LINE : CLEAR_LINE);
+	}
+}
+
+void taitotz_state::lnk_rx_push(u32 data)
+{
+	if (m_lnk_rx_wr - m_lnk_rx_rd < std::size(m_lnk_rx))
+		m_lnk_rx[m_lnk_rx_wr++ & 0xff] = data;
+}
+
+TIMER_CALLBACK_MEMBER(taitotz_state::lnk_bus_reset)
+{
+	// self-IDs of the nodes: link active, gap count 63, S400, contender;
+	// alone, all three ports unconnected; with the other machine, port 0
+	// goes to it, node 1 being the root
+	int const nodes = m_lnk_peer ? 2 : 1;
+	if (!m_lnk_peer)
+		m_lnk_id = 0;
+	bool const root = m_lnk_id == nodes - 1;
+	m_lnk_phy[0] = (m_lnk_id << 2) | (root ? 0x02 : 0x00) | 0x01;
+	m_lnk_reg[0x08 / 4] = 0x8000ffc0 | m_lnk_id;
+
+	m_lnk_rx_rd = m_lnk_rx_wr = 0;
+	lnk_rx_push(0x000000e0);
+	for (int i = 0; i < nodes; i++)
+	{
+		u32 const port0 = (nodes == 1) ? 0x40 : (i == nodes - 1) ? 0xc0 : 0x80;
+		u32 const selfid = 0x807f8814 | (i << 24) | port0;
+		lnk_rx_push(selfid);
+		lnk_rx_push(~selfid);
+	}
+	lnk_rx_push(0);
+
+	m_lnk_int |= 0x4000 | 0x00100000;
+	if (m_lnk_irq)
+	{
+		// new event while the line is still up: make a fresh edge
+		m_lnk_irq = false;
+		m_iocpu->set_input_line(TLCS900_INT1, CLEAR_LINE);
+	}
+	lnk_update_irq();
+}
+
+void taitotz_state::lnk_transmit()
+{
+	const u32 count = m_lnk_tx_count;
+	m_lnk_tx_count = 0;
+	if (count < 2)
+		return;
+
+	const int tcode = (m_lnk_tx[0] >> 4) & 0xf;
+	const int dest = (m_lnk_tx[1] >> 16) & 0x3f;
+	LOGMASKED(LOG_LAN, "1394 tx tcode %x dest %02x %08x %08x %08x (%d)\n", tcode, dest, m_lnk_tx[1], count > 2 ? m_lnk_tx[2] : 0, count > 3 ? m_lnk_tx[3] : 0, count);
+
+	// to the other machine: the packet as received, the destination with
+	// the transaction code in the first quadlet, the source ID of this node
+	// in the second (TX: speed and transaction code, then destination ID)
+	bool const to_peer = m_lnk_peer && (dest == 0x3f || dest == (m_lnk_id ^ 1));
+	if (to_peer)
+	{
+		u32 packet[std::size(m_lnk_tx)];
+		std::copy_n(m_lnk_tx, count, packet);
+		packet[0] = (m_lnk_tx[1] & 0xffff0000) | (m_lnk_tx[0] & 0xffff);
+		packet[1] = ((0xffc0 | m_lnk_id) << 16) | (m_lnk_tx[1] & 0xffff);
+		lnk_net_send(LNK_NET_PACKET, packet, count);
 	}
 
-	return 0;
+	// broadcasts are not acknowledged; the other machine takes the rest
+	// at once (ack complete), they are lost without it
+	m_lnk_ack = (dest == 0x3f) ? 0x00 : to_peer ? 0x01 : 0x1f;
+	m_lnk_tx_timer->adjust(attotime::from_usec(20));
+}
+
+void taitotz_state::lnk_net_close()
+{
+	m_lnk_line_rx.reset();
+	m_lnk_line_tx.reset();
+	m_lnk_inbuf.clear();
+	if (m_lnk_peer)
+	{
+		LOGMASKED(LOG_LAN, "1394 link lost\n");
+		m_lnk_peer = false;
+		m_lnk_reset_timer->adjust(attotime::from_usec(200));
+	}
+}
+
+void taitotz_state::lnk_net_send(u32 type, u32 const *data, u32 count)
+{
+	if (!m_lnk_line_tx)
+		return;
+	// a frame: type and quadlet count, then the quadlets, big-endian
+	std::vector<u8> frame((count + 1) * 4);
+	put_u32be(&frame[0], (type << 24) | count);
+	for (u32 i = 0; i < count; i++)
+		put_u32be(&frame[(i + 1) * 4], data[i]);
+	if (m_lnk_line_tx->write(frame.data(), frame.size()) != frame.size())
+		lnk_net_close();
+}
+
+void taitotz_state::lnk_net_receive(u32 type, u32 const *data, u32 count)
+{
+	switch (type)
+	{
+		case LNK_NET_HELLO:
+			if (count < 1 || data[0] == m_lnk_token)
+			{
+				// connected to this machine: no link
+				osd_printf_warning("taitotz: the IEEE1394 link is connected to itself\n");
+				m_lnk_net = false;
+				lnk_net_close();
+				break;
+			}
+			// the cable plugged: a bus reset on both nodes, the lower token being node 0
+			m_lnk_id = (m_lnk_token < data[0]) ? 0 : 1;
+			m_lnk_peer = true;
+			LOGMASKED(LOG_LAN, "1394 link up, node %d\n", m_lnk_id);
+			m_lnk_reset_timer->adjust(attotime::from_usec(200));
+			break;
+
+		case LNK_NET_RESET:
+			m_lnk_reset_timer->adjust(attotime::from_usec(200));
+			break;
+
+		case LNK_NET_PACKET:
+		{
+			if (!m_lnk_peer || count < 2)
+				break;
+			int const dest = (data[0] >> 16) & 0x3f;
+			if (dest != 0x3f && dest != m_lnk_id)
+				break;
+			if (m_lnk_rx_wr - m_lnk_rx_rd + count + 1 > std::size(m_lnk_rx))
+				break;
+			for (u32 i = 0; i < count; i++)
+				lnk_rx_push(data[i]);
+			lnk_rx_push(0x00010000);    // trailer
+			if (m_lnk_irq && !BIT(m_lnk_int, 20))
+			{
+				m_lnk_irq = false;
+				m_iocpu->set_input_line(TLCS900_INT1, CLEAR_LINE);
+			}
+			m_lnk_int |= 0x00100000;
+			lnk_update_irq();
+			break;
+		}
+	}
+}
+
+TIMER_CALLBACK_MEMBER(taitotz_state::lnk_poll)
+{
+	if (!m_lnk_net)
+		return;
+
+	// listen, and connect to the other machine (again each second)
+	if (!m_lnk_line_rx)
+	{
+		m_lnk_line_rx = std::make_unique<emu_file>(OPEN_FLAG_WRITE | OPEN_FLAG_CREATE);
+		if (m_lnk_line_rx->open(m_lnk_localhost))
+			m_lnk_line_rx.reset();
+	}
+	if (!m_lnk_line_tx && machine().time() >= m_lnk_retry)
+	{
+		m_lnk_retry = machine().time() + attotime::from_seconds(1);
+		m_lnk_line_tx = std::make_unique<emu_file>(OPEN_FLAG_READ);
+		if (m_lnk_line_tx->open(m_lnk_remotehost))
+			m_lnk_line_tx.reset();
+		else
+			lnk_net_send(LNK_NET_HELLO, &m_lnk_token, 1);
+	}
+
+	// the frames received
+	if (m_lnk_line_rx)
+	{
+		u8 buffer[4096];
+		u32 length;
+		while ((length = m_lnk_line_rx->read(buffer, sizeof(buffer))) > 0)
+			m_lnk_inbuf.insert(m_lnk_inbuf.end(), buffer, buffer + length);
+		size_t pos = 0;
+		while (m_lnk_inbuf.size() - pos >= 4)
+		{
+			u32 const header = get_u32be(&m_lnk_inbuf[pos]);
+			u32 const count = header & 0xffff;
+			if (m_lnk_inbuf.size() - pos < (count + 1) * 4)
+				break;
+			std::vector<u32> data(count);
+			for (u32 i = 0; i < count; i++)
+				data[i] = get_u32be(&m_lnk_inbuf[pos + (i + 1) * 4]);
+			pos += (count + 1) * 4;
+			lnk_net_receive(header >> 24, data.data(), count);
+			if (!m_lnk_net)
+				return;
+		}
+		m_lnk_inbuf.erase(m_lnk_inbuf.begin(), m_lnk_inbuf.begin() + pos);
+	}
+}
+
+TIMER_CALLBACK_MEMBER(taitotz_state::lnk_tx_done)
+{
+	if (m_lnk_irq && !(m_lnk_int & 0x00800000))
+	{
+		m_lnk_irq = false;
+		m_iocpu->set_input_line(TLCS900_INT1, CLEAR_LINE);
+	}
+	m_lnk_int |= 0x00800000;
+	lnk_update_irq();
+}
+
+u64 taitotz_state::ieee1394_r(offs_t offset, u64 mem_mask)
+{
+	u64 res = 0;
+	if (ACCESSING_BITS_32_63)
+		res |= u64(lnk_reg_r(offset * 2)) << 32;
+	if (ACCESSING_BITS_0_31)
+		res |= lnk_reg_r(offset * 2 + 1);
+	return res;
 }
 
 void taitotz_state::ieee1394_w(offs_t offset, u64 data, u64 mem_mask)
 {
+	if (ACCESSING_BITS_32_63)
+		lnk_reg_w(offset * 2, data >> 32);
+	if (ACCESSING_BITS_0_31)
+		lnk_reg_w(offset * 2 + 1, u32(data));
 }
 
 u64 taitotz_state::ppc_common_r(offs_t offset, u64 mem_mask)
@@ -1952,7 +2627,19 @@ void taitotz_state::ppc_common_w(offs_t offset, u64 data, u64 mem_mask)
 		m_io_share_ram[offset * 2] = (u16)(data >> 32);
 	}
 
-	if (offset == 0x7ff)
+	// fast HDD transfers: the PPC cleared our answer, go on with the next sector
+	if ((offset == 0x7ff) && ACCESSING_BITS_32_47 && (m_hdd_state == HDD_REPLIED) && (m_io_share_ram[0xffe] == 0))
+		hdd_ack();
+
+	// (bit 15 of the LBA high word asks for the drive identification, left
+	// to the TLCS)
+	if ((offset == 0x7ff) && ACCESSING_BITS_0_15 && ((m_io_share_ram[0xfff] == 0x1010) || (m_io_share_ram[0xfff] == 0x1020)) && (m_hdd_state == HDD_IDLE) &&
+			!BIT(m_io_share_ram[0x1a04 / 2], 15) &&
+			m_hdd_image.found() && m_hdd_image->exists() && (m_config.read_safe(1) & 1))
+	{
+		hdd_start(m_io_share_ram[0xfff] == 0x1020);
+	}
+	else if (offset == 0x7ff)
 	{
 		const u16 tlcs_cmd = m_io_share_ram[0xfff];
 		if (tlcs_cmd != 0x0000 && tlcs_cmd != 0x1010 && tlcs_cmd != 0x1020 && tlcs_cmd != 0x6000 && tlcs_cmd != 0x6010 &&
@@ -1973,8 +2660,23 @@ void taitotz_state::ppc_common_w(offs_t offset, u64 data, u64 mem_mask)
 					m_io_share_ram[0x1c18 / 2], m_io_share_ram[0x1c1a / 2]);
 		}
 
+		// sound load: the I/O CPU uploads the SOS to the sound CPU, which
+		// is waited for by the stand-in for its mask ROM
+		if (m_real_sound && tlcs_cmd == 0x4000 && m_snd_state == SND_IDLE)
+		{
+			m_snd_state = SND_KICK;
+			m_snd_mbox[0x17] = 0;
+			snd_pulse(0x00, 2000);
+		}
+
 		// hacky way to handle some commands for now
-		if (tlcs_cmd == 0x4001)
+		if (m_real_sound && (tlcs_cmd & 0xff00) == 0x4000)
+		{
+			// sound commands: the I/O CPU deals with them
+			m_iocpu->set_input_line(TLCS900_INT0, ASSERT_LINE);
+			m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
+		}
+		else if (tlcs_cmd == 0x4001)
 		{
 			m_io_share_ram[0xfff] = 0x0000;
 			m_io_share_ram[0xe00] = 0xffff;
@@ -1982,12 +2684,6 @@ void taitotz_state::ppc_common_w(offs_t offset, u64 data, u64 mem_mask)
 		}
 		else if (tlcs_cmd == 0x4004 || tlcs_cmd == 0x4000)
 		{
-			m_io_share_ram[0xfff] = 0x0000;
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
-		}
-		else if (tlcs_cmd == 0x7004)
-		{
-			// this command seems to turn off interrupts on TLCS...
 			m_io_share_ram[0xfff] = 0x0000;
 			m_maincpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
 		}
@@ -2094,6 +2790,11 @@ void taitotz_state::tlcs_common_w(offs_t offset, u8 data)
 
 	if (offset == 0x1ffd)
 	{
+		// the TLCS answered (vblank) over our pending HDD answer: send it again
+		// once the PPC is done with this one
+		if (m_hdd_state == HDD_REPLIED)
+			m_hdd_resend = true;
+
 		if (m_io_share_ram[0xffe] != 0xd000 &&
 			m_io_share_ram[0xffe] != 0x1011 &&
 			m_io_share_ram[0xffe] != 0x1012 &&
@@ -2177,8 +2878,29 @@ u16 taitotz_state::tlcs_ide0_r(offs_t offset)
 		// Type Zero doesn't like the index bit. It's defined as vendor-specific, so it probably shouldn't be up.
 		// The status check explicitly checks for 0x50 (drive ready, seek complete).
 		d &= ~0x2;
+
+		// HACK: MAME's ATA raises the next sector interrupt 400ns after the
+		// data read, while the line is still up (the status wasn't read yet),
+		// so the TLCS (edge triggered INT2) misses it on the multi-sector
+		// reads of the sound load: raise it again after the status read
+		if (m_real_sound && !machine().side_effects_disabled())
+		{
+			if (m_fake_ide_irq)
+			{
+				m_fake_ide_irq = false;
+				m_iocpu->set_input_line(TLCS900_INT2, CLEAR_LINE);
+			}
+			if ((d & 0x88) == 0x08)
+				m_ide_irq_timer->adjust(attotime::from_usec(5));
+		}
 	}
 	return d;
+}
+
+TIMER_CALLBACK_MEMBER(taitotz_state::ide_irq_cb)
+{
+	m_fake_ide_irq = true;
+	m_iocpu->set_input_line(TLCS900_INT2, ASSERT_LINE);
 }
 
 u16 taitotz_state::tlcs_ide1_r(offs_t offset)
@@ -2224,10 +2946,19 @@ void taitotz_state::tlcs900h_mem(address_map &map)
 	map(0x040000, 0x041fff).ram().share("nvram");                                   // Backup RAM
 	map(0x044000, 0x04400f).rw(FUNC(taitotz_state::tlcs_rtc_r), FUNC(taitotz_state::tlcs_rtc_w));
 	map(0x060000, 0x061fff).rw(FUNC(taitotz_state::tlcs_common_r), FUNC(taitotz_state::tlcs_common_w));
-	map(0x064000, 0x064fff).ram().share("mbox_ram");                                // MBox
+	map(0x064000, 0x064fff).rw(FUNC(taitotz_state::snd_mbox_r), FUNC(taitotz_state::snd_mbox_w)); // MBox (IDT7133, to the sound CPU)
 	map(0x068000, 0x06800f).w(m_ata, FUNC(ata_interface_device::cs0_w)).r(FUNC(taitotz_state::tlcs_ide0_r));
 	map(0x06c000, 0x06c00f).w(m_ata, FUNC(ata_interface_device::cs1_w)).r(FUNC(taitotz_state::tlcs_ide1_r));
 	map(0xfc0000, 0xffffff).rom().region("io_cpu", 0);
+}
+
+void taitotz_state::sound_mn_map(address_map &map)
+{
+	map(0x00f000, 0x00fbff).ram();                                                  // internal RAM (3K)
+	map(0x040000, 0x040fff).rw(FUNC(taitotz_state::snd_mbox_mn_r), FUNC(taitotz_state::snd_mbox_mn_w)); // MBox (IDT7133)
+	map(0x080000, 0x08ffff).rom().region("sound_cpu", 0);                           // internal mask ROM (stand-in)
+	map(0x100000, 0x1007ff).r(m_zsg2, FUNC(zsg2_device::read)).w(FUNC(taitotz_state::snd_zsg2_w));
+	map(0x800000, 0x9fffff).ram();                                                  // 2MB DRAM: SOS and its data
 }
 
 void taitotz_state::landhigh_tlcs900h_mem(address_map &map)
@@ -2236,11 +2967,18 @@ void taitotz_state::landhigh_tlcs900h_mem(address_map &map)
 	map(0x400000, 0x401fff).ram().share("nvram");                                   // Backup RAM
 	map(0x404000, 0x40400f).rw(FUNC(taitotz_state::tlcs_rtc_r), FUNC(taitotz_state::tlcs_rtc_w));
 	map(0x900000, 0x901fff).rw(FUNC(taitotz_state::tlcs_common_r), FUNC(taitotz_state::tlcs_common_w));
-	map(0x910000, 0x910fff).ram().share("mbox_ram");                                // MBox
+	map(0x910000, 0x910fff).rw(FUNC(taitotz_state::snd_mbox_r), FUNC(taitotz_state::snd_mbox_w)); // MBox (IDT7133, to the sound CPU)
 	map(0x908000, 0x90800f).w(m_ata, FUNC(ata_interface_device::cs0_w)).r(FUNC(taitotz_state::tlcs_ide0_r));
 	map(0x918000, 0x91800f).w(m_ata, FUNC(ata_interface_device::cs1_w)).r(FUNC(taitotz_state::tlcs_ide1_r));
 	map(0xfc0000, 0xffffff).rom().region("io_cpu", 0);
 }
+
+// mame3d: the HDD transfers done by the driver rather than the I/O CPU
+#define TAITOTZ_CONFIG_PORT \
+	PORT_START("CONFIG") \
+	PORT_CONFNAME( 0x01, 0x01, "Fast HDD access" ) \
+	PORT_CONFSETTING(    0x00, DEF_STR( Off ) ) \
+	PORT_CONFSETTING(    0x01, DEF_STR( On ) )
 
 static INPUT_PORTS_START( taitotz )
 	PORT_START("INPUTS1")
@@ -2289,6 +3027,7 @@ static INPUT_PORTS_START( taitotz )
 	PORT_START("ANALOG6")
 	PORT_START("ANALOG7")
 	PORT_START("ANALOG8")
+	TAITOTZ_CONFIG_PORT
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( landhigh )
@@ -2348,6 +3087,7 @@ static INPUT_PORTS_START( landhigh )
 	PORT_START("ANALOG6")
 	PORT_START("ANALOG7")
 	PORT_START("ANALOG8")
+	TAITOTZ_CONFIG_PORT
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( batlgr2 )
@@ -2373,9 +3113,10 @@ static INPUT_PORTS_START( batlgr2 )
 
 	PORT_START("INPUTS3")
 	PORT_BIT( 0x00000001, IP_ACTIVE_LOW, IPT_UNUSED )
-	PORT_BIT( 0x00000002, IP_ACTIVE_LOW, IPT_BUTTON2 )                                  // Shift Down
-	PORT_BIT( 0x00000004, IP_ACTIVE_LOW, IPT_BUTTON1 )                                  // Shift Up
-	PORT_BIT( 0x00000008, IP_ACTIVE_LOW, IPT_BUTTON3 )                                  // View
+	// not on the pedal keys (left Ctrl and Alt), shifting at each press of the gas
+	PORT_BIT( 0x00000002, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_NAME("Shift Down") PORT_CODE(KEYCODE_Z) PORT_CODE(JOYCODE_BUTTON2)
+	PORT_BIT( 0x00000004, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_NAME("Shift Up") PORT_CODE(KEYCODE_A) PORT_CODE(JOYCODE_BUTTON1)
+	PORT_BIT( 0x00000008, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_NAME("View")
 	PORT_BIT( 0x00000010, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x000000e0, IP_ACTIVE_LOW, IPT_UNUSED )
 
@@ -2390,19 +3131,20 @@ static INPUT_PORTS_START( batlgr2 )
 	PORT_BIT( 0x00000080, IP_ACTIVE_LOW, IPT_UNUSED )
 
 	PORT_START("ANALOG1")       // Steering
-	PORT_BIT( 0x3ff, 0x200, IPT_PADDLE ) PORT_MINMAX(0x000,0x3ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(5)
+	PORT_BIT( 0x3ff, 0x200, IPT_PADDLE ) PORT_MINMAX(0x000,0x3ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(20)
 
 	PORT_START("ANALOG2")       // Gas Pedal
-	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL) PORT_MINMAX(0x000,0x3ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(5)
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL ) PORT_MINMAX(0x000,0x3ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(40)
 
 	PORT_START("ANALOG3")       // Brake Pedal
-	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL2 ) PORT_MINMAX(0x000,0x3ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(5)
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL2 ) PORT_MINMAX(0x000,0x3ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(40)
 
 	PORT_START("ANALOG4")
 	PORT_START("ANALOG5")
 	PORT_START("ANALOG6")
 	PORT_START("ANALOG7")
 	PORT_START("ANALOG8")
+	TAITOTZ_CONFIG_PORT
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( pwrshovl )
@@ -2467,6 +3209,7 @@ static INPUT_PORTS_START( pwrshovl )
 
 	PORT_START("ANALOG8")       // P2_Lever Right-Y
 	PORT_BIT( 0x3ff, 0x200, IPT_AD_STICK_Y ) PORT_PLAYER(4) PORT_MINMAX(0x000,0x3ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(5)
+	TAITOTZ_CONFIG_PORT
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( styphp )
@@ -2522,6 +3265,7 @@ static INPUT_PORTS_START( styphp )
 	PORT_START("ANALOG6")
 	PORT_START("ANALOG7")
 	PORT_START("ANALOG8")
+	TAITOTZ_CONFIG_PORT
 INPUT_PORTS_END
 
 static INPUT_PORTS_START(dendego3)
@@ -2572,10 +3316,36 @@ static INPUT_PORTS_START(dendego3)
 	PORT_START("ANALOG6")
 	PORT_START("ANALOG7")
 	PORT_START("ANALOG8")
+	TAITOTZ_CONFIG_PORT
 INPUT_PORTS_END
 
 void taitotz_state::machine_reset()
 {
+	m_hdd_timer->adjust(attotime::never);
+	m_hdd_state = HDD_IDLE;
+	m_hdd_resend = false;
+
+	m_lnk_reset_timer->adjust(attotime::never);
+	m_lnk_tx_timer->adjust(attotime::never);
+	std::fill(std::begin(m_lnk_reg), std::end(m_lnk_reg), 0);
+	std::fill(std::begin(m_lnk_phy), std::end(m_lnk_phy), 0);
+	m_lnk_phy[0] = 0x03;    // physical ID 0, root, cable power
+	m_lnk_phy[1] = 0x3f;    // gap count
+	m_lnk_phy[2] = 0x43;    // S400, 3 ports
+	m_lnk_int = 0;
+	m_lnk_rx_rd = m_lnk_rx_wr = 0;
+	m_lnk_tx_count = 0;
+	m_lnk_ack = 0;
+	m_lnk_irq = false;
+	m_iocpu->set_input_line(TLCS900_INT1, CLEAR_LINE);
+	if (m_lnk_net)
+		m_lnk_poll_timer->adjust(attotime::from_usec(250), 0, attotime::from_usec(250));
+
+	m_snd_timer->adjust(attotime::never);
+	m_ide_irq_timer->adjust(attotime::never);
+	m_snd_state = SND_IDLE;
+	m_fake_ide_irq = false;
+
 	if (m_hdd_serial_number != nullptr)
 	{
 		ide_hdd_device *hdd = m_ata->subdevice<ata_slot_device>("0")->subdevice<ide_hdd_device>("hdd");
@@ -2588,8 +3358,335 @@ void taitotz_state::machine_reset()
 	}
 }
 
+/*
+    Sound
+
+    The sound program (SOS, "sound OS") is on the HDD: at boot (PPC command
+    0x4000) the I/O CPU uploads it to the sound CPU DRAM through the IDT7133
+    dual port RAM, in blocks (header at 0x100: 24-bit address, length, byte
+    sum; data at 0x108; block status at 0x13: 0x10 more, 0x1f last). The
+    sound CPU asks for each block by writing its request code at 0x12 and
+    pulsing its P3.6 line, the TLCS INT8. Its mask ROM (e68-01) isn't
+    dumped: what it does is stood in for here (taking the SOS blocks), and
+    a small program in its place idles and dispatches the interrupts to the
+    SOS handler table. The SOS then loads its own data (patches, sequences,
+    6MB of samples into the ZSG-2 RAM) and plays the MIDI-like commands the
+    I/O CPU puts in the mailbox ring (0x80, 32 entries of 4 bytes).
+
+    Not done: the ZFX-2 DSP (reverb/chorus, bit banged on P4/P6) and the
+    sound CPU serial ports. The timer rates and interrupt levels the mask
+    ROM sets up are guesses, and the ZSG-2 doesn't report its playback
+    position, so the streamed music stops being refilled.
+*/
+
+u8 taitotz_state::snd_mbox_r(offs_t offset)
+{
+	if (m_real_sound && offset == 0x17 && m_snd_state == SND_KICK && !machine().side_effects_disabled())
+	{
+		// the TLCS got past its INT8 wait and polls the ready flag: ask for
+		// the first SOS block
+		m_snd_state = SND_UPLOAD;
+		LOGMASKED(LOG_SOUND, "SOS upload start\n");
+		snd_pulse(0x10, 50);
+	}
+	return m_snd_mbox[offset];
+}
+
+void taitotz_state::snd_mbox_w(offs_t offset, u8 data)
+{
+	m_snd_mbox[offset] = data;
+	if (!m_real_sound)
+		return;
+
+	if (offset >= 0x80 && offset < 0x100 && (offset & 3) == 3 && data == 0x55)
+	{
+		// ring entry: taken by the SOS once it runs, dropped until then
+		LOGMASKED(LOG_SOUND, "ring %02x %02x %02x\n", m_snd_mbox[offset - 3], m_snd_mbox[offset - 2], m_snd_mbox[offset - 1]);
+		if (m_snd_state != SND_RUNNING)
+			m_snd_mbox[0x15] = (offset + 1 - 0x80) & 0x7f;
+	}
+	else if (offset == 0x13 && m_snd_state == SND_UPLOAD && (data == 0x10 || data == 0x1f))
+	{
+		// SOS block
+		u32 const addr = m_snd_mbox[0x100] | (m_snd_mbox[0x101] << 8) | (m_snd_mbox[0x102] << 16);
+		u32 const len = m_snd_mbox[0x104] | (m_snd_mbox[0x105] << 8);
+		address_space &space = m_soundcpu->space(AS_PROGRAM);
+		for (u32 i = 0; i < len && 0x108 + i < 0x1000; i++)
+			space.write_byte(addr + i, m_snd_mbox[0x108 + i]);
+
+		if (data == 0x10)
+		{
+			snd_pulse(0x10, 50);
+		}
+		else
+		{
+			m_snd_state = SND_RUNNING;
+			m_snd_mbox[0x12] = 0;
+			snd_start_sos();
+		}
+	}
+}
+
+void taitotz_state::snd_zsg2_w(offs_t offset, u16 data, u16 mem_mask)
+{
+	// sample RAM write port (not in zsg2.cpp): 0x638/0x63a byte address
+	// (bit 23 = write), 0x63c/0x63e data
+	if (offset == 0x638 / 2)
+		m_zsg_wa_lo = data;
+	else if (offset == 0x63a / 2)
+		m_zsg_wa_hi = data;
+	else if (offset == 0x63c / 2)
+		m_zsg_wd_lo = data;
+	else if (offset == 0x63e / 2 && (m_zsg_wa_hi & 0x80))
+	{
+		u32 const index = (((m_zsg_wa_hi & 0x7f) << 16) | m_zsg_wa_lo) >> 2;
+		if (index < m_zsg2_ram.length())
+			m_zsg2_ram[index] = m_zsg_wd_lo | (u32(data) << 16);
+		return;
+	}
+	m_zsg2->write(offset, data, mem_mask);
+}
+
+void taitotz_state::snd_int8()
+{
+	m_iocpu->set_input_line(TLCS900_INT8, ASSERT_LINE);
+	m_iocpu->set_input_line(TLCS900_INT8, CLEAR_LINE);
+}
+
+void taitotz_state::snd_pulse(u8 status, int usec)
+{
+	m_snd_next_status = status;
+	m_snd_timer->adjust(attotime::from_usec(usec));
+}
+
+TIMER_CALLBACK_MEMBER(taitotz_state::snd_pulse_cb)
+{
+	m_snd_mbox[0x12] = m_snd_next_status;
+	snd_int8();
+
+	// keep at it until the TLCS polls the ready flag
+	if (m_snd_state == SND_KICK)
+		snd_pulse(0x00, 2000);
+}
+
+void taitotz_state::snd_start_sos()
+{
+	// what the mask ROM presumably sets up before jumping to the SOS (which
+	// doesn't touch these): 1ms timers, interrupt levels, stack
+	address_space &space = m_soundcpu->space(AS_PROGRAM);
+	space.write_byte(0xfe1a, 99);       // prescaler 0: 10MHz / 100
+	space.write_byte(0xfe2a, 0xc0);     // prescaler 0 run, reload
+	space.write_byte(0xfe10, 99);       // timer 0: group 1
+	space.write_byte(0xfe20, 0xc2);
+	space.write_byte(0xfe15, 99);       // timer 5: group 2 bit 5 (1ms sequencer tick)
+	space.write_byte(0xfe25, 0xc2);
+	space.write_byte(0xfc43, 0x31);     // group 1: level 3, timer 0 enabled
+	space.write_byte(0xfc45, 0x20);     // group 2: level 2 (the SOS sets the enables)
+	m_soundcpu->set_state_int(10, 0x9ffff0);  // A3 (debugger register index, private to the core)
+	m_soundcpu->set_state_int(STATE_GENPC, 0x800000);
+	LOGMASKED(LOG_SOUND, "SOS start\n");
+}
+
+/*
+    Fast HDD transfers
+
+    The PPC reads and writes the HDD through the I/O CPU, one command per
+    transfer (0x1010 read, 0x1020 write): the TLCS moves the sectors one by
+    one through a shared RAM double buffer (0x60800/0x60a00 for reads,
+    0x60c00 for writes and presumably 0x60e00, toggled by bit 0 of
+    0x61a08), and answers for each sector (0x1011/0x1021, then
+    0x1012/0x1022 for the last one), waiting for the PPC to clear the
+    answer before the next one. Each sector costs a PPC <-> TLCS round trip
+    that the scheduler makes last a full timeslice (loads took minutes), so
+    the transfer is done here instead, with the disk image, the same way.
+
+    Parameters (TLCS addresses): 0x61a02 sector count, 0x61a04/0x61a06
+    LBA (high/low; bit 31 set: the drive identification instead, used by
+    the ID check of the later BIOS, done by the TLCS), 0x61a08 bit 1 set
+    for a write. Status at 0x61a00: ATA status in the high byte (bit 0 =
+    error, the only bit the PPC checks), ATA error in the low byte.
+*/
+
+void taitotz_state::hdd_start(bool write)
+{
+	// the TLCS takes the command and clears it
+	m_io_share_ram[0xfff] = 0;
+	m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
+
+	m_hdd_count = m_io_share_ram[0x1a02 / 2] & 0xff;
+	if (m_hdd_count == 0)
+		m_hdd_count = 256;
+	m_hdd_lba = ((m_io_share_ram[0x1a04 / 2] << 16) | m_io_share_ram[0x1a06 / 2]) & 0x0fffffff;
+	m_hdd_write = write;
+	if (write)
+		m_io_share_ram[0x1a08 / 2] |= 2;
+	else
+		m_io_share_ram[0x1a08 / 2] &= ~2;
+
+	m_hdd_state = HDD_READING;
+	m_hdd_resend = false;
+	m_hdd_reply = 0;
+	m_hdd_timer->adjust(attotime::from_usec(20));
+}
+
+TIMER_CALLBACK_MEMBER(taitotz_state::hdd_sector)
+{
+	// the answer word is still busy (vblank message for the PPC): wait
+	if (m_io_share_ram[0xffe] != 0)
+	{
+		m_hdd_timer->adjust(attotime::from_usec(20));
+		return;
+	}
+
+	if (!m_hdd_resend)
+	{
+		u8 buffer[512];
+		u16 *const data = &m_io_share_ram[((m_hdd_write ? 0xc00 : 0x800) + (m_io_share_ram[0x1a08 / 2] & 1) * 0x200) / 2];
+		bool ok;
+		if (m_hdd_write)
+		{
+			for (int i = 0; i < 256; i++)
+			{
+				buffer[i * 2] = u8(data[i]);
+				buffer[i * 2 + 1] = u8(data[i] >> 8);
+			}
+			ok = m_hdd_image->write(m_hdd_lba, buffer);
+		}
+		else
+		{
+			ok = m_hdd_image->read(m_hdd_lba, buffer);
+			for (int i = 0; i < 256; i++)
+				data[i] = buffer[i * 2] | (buffer[i * 2 + 1] << 8);
+		}
+		m_io_share_ram[0x1a08 / 2] ^= 1;
+
+		if (!ok)
+		{
+			m_io_share_ram[0x1a00 / 2] = 0x5184;  // error, ABRT
+			m_hdd_count = 1;
+		}
+		else
+		{
+			m_io_share_ram[0x1a00 / 2] = (m_hdd_count == 1) ? 0x5200 : 0x5800;
+		}
+		m_hdd_reply = (m_hdd_write ? 0x1020 : 0x1010) | ((m_hdd_count == 1) ? 2 : 1);
+	}
+
+	m_hdd_resend = false;
+	m_hdd_state = HDD_REPLIED;
+	m_io_share_ram[0xffe] = m_hdd_reply;
+	m_maincpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
+}
+
+void taitotz_state::hdd_ack()
+{
+	if (m_hdd_resend)
+	{
+		// our answer was overwritten: send it again
+		m_hdd_state = HDD_READING;
+		m_hdd_timer->adjust(attotime::from_usec(20));
+	}
+	else if (--m_hdd_count != 0)
+	{
+		m_hdd_lba++;
+		m_hdd_state = HDD_READING;
+		m_hdd_timer->adjust(attotime::from_usec(20));
+	}
+	else
+	{
+		m_hdd_state = HDD_IDLE;
+	}
+}
+
 void taitotz_state::machine_start()
 {
+	m_hdd_timer = timer_alloc(FUNC(taitotz_state::hdd_sector), this);
+	m_lnk_reset_timer = timer_alloc(FUNC(taitotz_state::lnk_bus_reset), this);
+	m_lnk_tx_timer = timer_alloc(FUNC(taitotz_state::lnk_tx_done), this);
+	m_lnk_poll_timer = timer_alloc(FUNC(taitotz_state::lnk_poll), this);
+
+	// the link to a second machine, when the comm options set one
+	emu_options const &opts = machine().options();
+	m_lnk_net = strcmp(opts.comm_remotehost(), "127.0.0.1") || strcmp(opts.comm_localport(), opts.comm_remoteport());
+	m_lnk_localhost = util::string_format("socket.%s:%s", opts.comm_localhost(), opts.comm_localport());
+	m_lnk_remotehost = util::string_format("socket.%s:%s", opts.comm_remotehost(), opts.comm_remoteport());
+	m_lnk_token = osd_ticks() ^ (u32(reinterpret_cast<uintptr_t>(this)) << 7) ^ machine().rand();
+	m_snd_timer = timer_alloc(FUNC(taitotz_state::snd_pulse_cb), this);
+	m_ide_irq_timer = timer_alloc(FUNC(taitotz_state::ide_irq_cb), this);
+
+	if (m_real_sound)
+	{
+		// stand-in for the mask ROM: idle until the SOS is uploaded, and the
+		// interrupt entry, going to the SOS handler table at (0xf002),
+		// indexed by the interrupt group
+		static const u8 stub[] = {
+			0xf4, 0xe0, 0xfb, 0xff, 0xff,   // 080000: jmp 080000
+			0xf6, 0xf6, 0xf6,               // nop x3
+			0xd3, 0xf4,                     // 080008: add -12, a3
+			0xf5, 0x5c, 0x00,               // movx d0, (0, a3)
+			0xf5, 0x5d, 0x04,               // movx d1, (4, a3)
+			0x5c, 0x08,                     // mov a0, (8, a3)
+			0xc8, 0x0e, 0xfc,               // mov (fc0e), d0   ; IAGR = group * 2
+			0x90,                           // add d0, d0
+			0xf7, 0x30, 0x02, 0xf0,         // mov (f002), a0
+			0xf2, 0x00,                     // add d0, a0
+			0x70, 0x00,                     // mov (0, a0), a0
+			0xf0, 0x01,                     // jsr (a0)
+			0xf5, 0x7c, 0x00,               // movx (0, a3), d0
+			0xf5, 0x7d, 0x04,               // movx (4, a3), d1
+			0x7c, 0x08,                     // mov (8, a3), a0
+			0xd3, 0x0c,                     // add 12, a3
+			0xeb                            // rti
+		};
+		std::copy(std::begin(stub), std::end(stub), memregion("sound_cpu")->base());
+
+		// P3.6: the TLCS INT8
+		m_soundcpu->space(AS_PROGRAM).install_write_tap(0xffc2, 0xffc3, "snd_p3", [this](offs_t offset, u16 &data, u16 mem_mask) {
+			if (ACCESSING_BITS_8_15)
+			{
+				u8 const v = data >> 8;
+				if (!BIT(m_snd_p3, 6) && BIT(v, 6))
+					snd_int8();
+				m_snd_p3 = v;
+			}
+		});
+	}
+	else
+	{
+		// sound not hooked up for this game
+		m_soundcpu->suspend(SUSPEND_REASON_DISABLE, true);
+	}
+
+	save_item(NAME(m_snd_mbox));
+	save_item(NAME(m_snd_state));
+	save_item(NAME(m_snd_next_status));
+	save_item(NAME(m_snd_p3));
+	save_item(NAME(m_zsg_wa_lo));
+	save_item(NAME(m_zsg_wa_hi));
+	save_item(NAME(m_zsg_wd_lo));
+	save_item(NAME(m_fake_ide_irq));
+
+	save_item(NAME(m_scr_base));
+	save_item(NAME(m_video_unk_reg));
+
+	save_item(NAME(m_hdd_lba));
+	save_item(NAME(m_hdd_count));
+	save_item(NAME(m_hdd_reply));
+	save_item(NAME(m_hdd_state));
+	save_item(NAME(m_hdd_resend));
+	save_item(NAME(m_hdd_write));
+
+	save_item(NAME(m_lnk_reg));
+	save_item(NAME(m_lnk_int));
+	save_item(NAME(m_lnk_phy));
+	save_item(NAME(m_lnk_rx));
+	save_item(NAME(m_lnk_rx_rd));
+	save_item(NAME(m_lnk_rx_wr));
+	save_item(NAME(m_lnk_tx));
+	save_item(NAME(m_lnk_tx_count));
+	save_item(NAME(m_lnk_ack));
+	save_item(NAME(m_lnk_irq));
+
 	// set conservative DRC options
 	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS);
 
@@ -2633,7 +3730,16 @@ void taitotz_state::taitotz(machine_config &config)
 	m_iocpu->an_read<7>().set_ioport("ANALOG8");
 	m_iocpu->set_addrmap(AS_PROGRAM, &taitotz_state::tlcs900h_mem);
 
-	// MN1020819DA sound CPU (not yet dumped/implemented)
+	// MN1020819DA sound CPU (its internal ROM isn't dumped, stood in for)
+	MN1020012A(config, m_soundcpu, XTAL(20'000'000));
+	m_soundcpu->set_addrmap(AS_PROGRAM, &taitotz_state::sound_mn_map);
+
+	SPEAKER(config, "speaker", 2).front();
+	ZSG2(config, m_zsg2, XTAL(25'000'000));
+	m_zsg2->add_route(2, "speaker", 1.0, 0);   // direct L
+	m_zsg2->add_route(3, "speaker", 1.0, 1);   // direct R
+	m_zsg2->add_route(0, "speaker", 0.3, 0);   // reverb send, dry (ZFX-2 DSP not emulated)
+	m_zsg2->add_route(1, "speaker", 0.3, 1);   // chorus send, dry
 
 	config.set_maximum_quantum(attotime::from_hz(120));
 
@@ -2663,7 +3769,8 @@ void taitotz_state::init_taitotz_152()
 {
 	u32 *rom = (u32*)memregion("user1")->base();
 	// HACK: skip sound load timeout
-	rom[(0x2c87c ^ 4) / 4] = 0x38600000;
+	if (!m_real_sound)
+		rom[(0x2c87c ^ 4) / 4] = 0x38600000;
 //  rom[(0x2c620 ^ 4) / 4] = 0x48000014;    // ID check skip (not needed with correct serial number)
 
 	if (ENABLE_DEBUG_PRINTS)
@@ -2679,7 +3786,8 @@ void taitotz_state::init_taitotz_111a()
 {
 	u32 *rom = (u32*)memregion("user1")->base();
 	// HACK: skip sound load timeout
-	rom[(0x2b748^4)/4] = 0x480000b8;
+	if (!m_real_sound)
+		rom[(0x2b748^4)/4] = 0x480000b8;
 }
 
 static const char LANDHIGH_HDD_SERIAL[] =           // "824915746386        "
@@ -2732,6 +3840,7 @@ void taitotz_state::init_landhigha()
 
 void taitotz_state::init_batlgear()
 {
+	m_real_sound = true;
 	init_taitotz_111a();
 
 	// unknown, not used by BIOS 1.11a
@@ -2742,6 +3851,7 @@ void taitotz_state::init_batlgear()
 
 void taitotz_state::init_batlgr2()
 {
+	m_real_sound = true;
 	init_taitotz_152();
 
 	m_hdd_serial_number = BATLGR2_HDD_SERIAL;
@@ -2751,6 +3861,7 @@ void taitotz_state::init_batlgr2()
 
 void taitotz_state::init_batlgr2a()
 {
+	m_real_sound = true;
 	init_taitotz_152();
 
 	m_hdd_serial_number = BATLGR2A_HDD_SERIAL;
@@ -2812,7 +3923,9 @@ ROM_START( taitotz )
 	TAITOTZ_BIOS_V152
 
 	ROM_REGION16_LE( 0x40000, "io_cpu", ROMREGION_ERASE00 )
-	ROM_REGION( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 	ROM_REGION( 0x500, "plds", ROMREGION_ERASE00 )
 	DISK_REGION( "ata:0:hdd" )
 ROM_END
@@ -2843,8 +3956,10 @@ ROM_START( landhigh )
 	ROM_LOAD16_BYTE( "e82-03.ic14", 0x000000, 0x020000, CRC(0de65b4d) SHA1(932316f7435259b723a29843d58b2e3dca92e7b7) )
 	ROM_LOAD16_BYTE( "e82-04.ic15", 0x000001, 0x020000, CRC(b3cb0f3d) SHA1(80414f50a1593c6b849d9f37e94a32168699a5c1) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	ROM_REGION( 0x500, "plds", 0 )
 	ROM_LOAD( "e82-01.ic44", 0x000, 0x117, CRC(49eea30f) SHA1(ef97c792358f05b9214a2f58ee1e97e8208806c4) )
@@ -2863,8 +3978,10 @@ ROM_START( landhigha )
 	ROM_LOAD16_BYTE( "e82-03.ic14", 0x000000, 0x020000, CRC(0de65b4d) SHA1(932316f7435259b723a29843d58b2e3dca92e7b7) )
 	ROM_LOAD16_BYTE( "e82-04.ic15", 0x000001, 0x020000, CRC(b3cb0f3d) SHA1(80414f50a1593c6b849d9f37e94a32168699a5c1) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	ROM_REGION( 0x500, "plds", 0 )
 	ROM_LOAD( "e82-01.ic44", 0x000, 0x117, CRC(49eea30f) SHA1(ef97c792358f05b9214a2f58ee1e97e8208806c4) )
@@ -2883,8 +4000,10 @@ ROM_START( batlgear )
 	ROM_LOAD16_BYTE( "e68-07.ic14",  0x000000, 0x020000, CRC(554c6fd7) SHA1(9f203dead81c7ccf73d7fd462cab147cd17f890f) )
 	ROM_LOAD16_BYTE( "e68-08.ic15",  0x000001, 0x020000, CRC(f1932380) SHA1(64d12e858af15a9ba8254917da13863ac7c9c050) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	DISK_REGION( "ata:0:hdd" )
 	DISK_IMAGE( "batlgear", 0, SHA1(eab283839ad3e0a3e6be11f6482570db334eacca) )
@@ -2898,8 +4017,10 @@ ROM_START( batlgr2 )
 	ROM_LOAD16_BYTE( "e87-03.ic14",  0x000000, 0x020000, CRC(49ae7cd0) SHA1(15f07a6bb2044a85a2139481f1dc95a44520c929) )
 	ROM_LOAD16_BYTE( "e87-04.ic15",  0x000001, 0x020000, CRC(59f8f75f) SHA1(f5595751b10c0033f460114c43f5e2c192fe61f1) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	// BATTLE GEAR 2 M9005023A VER.2.04J
 	// FUJITSU MPE3064AT
@@ -2915,8 +4036,10 @@ ROM_START( batlgr2a )
 	ROM_LOAD16_BYTE( "e87-03.ic14",  0x000000, 0x020000, CRC(49ae7cd0) SHA1(15f07a6bb2044a85a2139481f1dc95a44520c929) )
 	ROM_LOAD16_BYTE( "e87-04.ic15",  0x000001, 0x020000, CRC(59f8f75f) SHA1(f5595751b10c0033f460114c43f5e2c192fe61f1) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	DISK_REGION( "ata:0:hdd" )
 	DISK_IMAGE( "bg2_201j", 0, SHA1(542d12682bd0f95143368578461c6a4fcc492fcc) )
@@ -2930,8 +4053,10 @@ ROM_START( pwrshovl )
 	ROM_LOAD16_BYTE( "e74-04++.ic14", 0x000000, 0x020000, CRC(ef21a261) SHA1(7398826dbf48014b9c7e9454f978f3e419ebc64b) ) // actually labeled E74-04**
 	ROM_LOAD16_BYTE( "e74-05++.ic15", 0x000001, 0x020000, CRC(2466217d) SHA1(dc814da3a1679cff001f179d3c1641af985a6490) ) // actually labeled E74-05**
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	ROM_REGION16_LE( 0x20000, "io_cpu2", 0 ) // another TMP95C063F, not hooked up yet
 	ROM_LOAD( "e74-06.ic2", 0x000000, 0x020000, CRC(cd4a99d3) SHA1(ea280e05a68308c1c5f1fc0ee8a25b33923df635) ) // located on the I/O PCB
@@ -2954,8 +4079,10 @@ ROM_START( raizpin )
 	ROM_LOAD16_BYTE( "f14-01.ic14",  0x000000, 0x020000, CRC(f86a184d) SHA1(46abd11430c08d4f384fb79a5a3a39e54f83b8d8) )
 	ROM_LOAD16_BYTE( "f14-02.ic15",  0x000001, 0x020000, CRC(bd2d0dee) SHA1(652f810702598184551de9fd69436862d48c1608) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	DISK_REGION( "ata:0:hdd" )
 	DISK_IMAGE( "raizpin", 0, SHA1(883ebcda03026df31da1cdb95af521e100c171ed) )
@@ -2969,8 +4096,10 @@ ROM_START( raizpinj )
 	ROM_LOAD16_BYTE( "f14-01.ic14",  0x000000, 0x020000, CRC(f86a184d) SHA1(46abd11430c08d4f384fb79a5a3a39e54f83b8d8) )
 	ROM_LOAD16_BYTE( "f14-02.ic15",  0x000001, 0x020000, CRC(bd2d0dee) SHA1(652f810702598184551de9fd69436862d48c1608) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	DISK_REGION( "ata:0:hdd" )
 	DISK_IMAGE( "raizin ping pong ver 2.01j", 0, BAD_DUMP SHA1(eddc803c2507d19f0a3e3cc217bb22a565c04f3e) ) // mokonaXVI says SYSROM file on HDD is corrupted
@@ -2984,8 +4113,10 @@ ROM_START( styphp )
 	ROM_LOAD16_BYTE( "e98-01.ic14", 0x000000, 0x020000, CRC(479b37ad) SHA1(a0e59d990665244a7919a104dc4b6869ccf90be1) )
 	ROM_LOAD16_BYTE( "e98-02.ic15", 0x000001, 0x020000, CRC(d8da590f) SHA1(b33a67d81e388d7863adaf03041911c7f84d193b) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Undumped internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Undumped internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	DISK_REGION( "ata:0:hdd" )
 	DISK_IMAGE( "styphp", 0, SHA1(c232d3460e37523346132544b8e23a5f9b447150) )
@@ -2999,8 +4130,10 @@ ROM_START( dendego3 )
 	ROM_LOAD16_BYTE( "e85-01.ic14", 0x000000, 0x020000, CRC(e16eba2a) SHA1(bd45117bb39cb98d93cdeb17dc72815e6000196b) )
 	ROM_LOAD16_BYTE( "e85-02.ic15", 0x000001, 0x020000, CRC(aa44e992) SHA1(9d176c150c18b085e2c2058507a34151214c1a02) )
 
-	ROM_REGION( 0x10000, "sound_cpu", 0 ) // Internal ROM
+	ROM_REGION16_LE( 0x10000, "sound_cpu", ROMREGION_ERASE00 ) // Internal ROM
 	ROM_LOAD( "e68-01.ic7", 0x000000, 0x010000, NO_DUMP )
+
+	ROM_REGION32_LE( 0x800000, "zsg2", ROMREGION_ERASE00 ) // sample RAM, loaded from the HDD
 
 	ROM_REGION16_LE( 0x20000, "io_cpu2", 0 ) // another TMP95C063F, not hooked up yet
 	ROM_LOAD( "e85-03.ic2", 0x000000, 0x020000, CRC(47712427) SHA1(69756f0331ae0a47214d430bc8942937878ddee4) ) // located on the I/O PCB
@@ -3016,7 +4149,7 @@ ROM_END
 
 
 GAME( 1999, taitotz,   0,        taitotz,  taitotz,  taitotz_state, empty_init,    ROT0, "Taito", "Type Zero BIOS", MACHINE_NO_SOUND | MACHINE_NOT_WORKING | MACHINE_IS_BIOS_ROOT )
-GAME( 1999, batlgear,  taitotz,  taitotz,  batlgr2,  taitotz_state, init_batlgear, ROT0, "Taito", "Battle Gear (VER.2.40A)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND | MACHINE_NODEVICE_LAN )
+GAME( 1999, batlgear,  taitotz,  taitotz,  batlgr2,  taitotz_state, init_batlgear, ROT0, "Taito", "Battle Gear (VER.2.40A)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
 GAME( 1999, landhigh,  taitotz,  landhigh, landhigh, taitotz_state, init_landhigh, ROT0, "Taito", "Landing High Japan (VER.2.01OK, single monitor)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND )
 GAME( 1999, landhigha, landhigh, landhigh, landhigh, taitotz_state, init_landhigha,ROT0, "Taito", "Landing High Japan (VER.2.02O)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND ) // instruments on sub monitor, requires sub monitor-compatible board
 GAME( 1999, pwrshovl,  taitotz,  taitotz,  pwrshovl, taitotz_state, init_pwrshovl, ROT0, "Taito", "Power Shovel ni Norou!! - Power Shovel Simulator (VER.2.07J)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND ) // 1999/8/5 19:13:35
