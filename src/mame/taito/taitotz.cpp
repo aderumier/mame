@@ -1006,8 +1006,10 @@ void taitotz_renderer::draw_scanline_noz(s32 scanline, const extent_t &extent, c
 
 		u32 addr = generate_texel_address(iu, iv);
 
-		u32 texel0 = texram[addr] & 0xffff;
-		u32 texel1 = (texram[addr] >> 16) & 0xffff;
+		// the transparency in the low half, the color in the high half or,
+		// with bits 16-17 of the third header word, in the low half
+		u32 const texel0 = texram[addr] & 0xffff;
+		u32 const texel1 = BIT(extradata.flags, 0) ? texel0 : (texram[addr] >> 16);
 		if (!BIT(texel0, 15))
 		{
 			s32 r = (texel1 & 0x7c00) >> 7;
@@ -1768,7 +1770,7 @@ void taitotz_renderer::process_direct_verts(const u32 *header, const u32 *vert_d
 				tv[j].p[2] = src_v[j]->p[POLY_V];
 				tv[j].p[3] = tv[j].p[4] = tv[j].p[5] = tv[j].p[6] = tv[j].p[7] = 0.0f;
 			}
-			m_vk->triangle(tv, m_cliprect, true, header[1] & 0x7ff, header[0] & 0xff, 0);
+			m_vk->triangle(tv, m_cliprect, true, header[1] & 0x7ff, header[0] & 0xff, (BIT(header[2], 16, 2) == 3) ? 0x10 : 0);
 		}
 		return;
 	}
@@ -1777,6 +1779,7 @@ void taitotz_renderer::process_direct_verts(const u32 *header, const u32 *vert_d
 	extra.texture = header[1] & 0x7ff;
 	extra.alpha = header[0] & 0xff;
 	extra.addblend = false;//!BIT(header[2], 2);
+	extra.flags = (BIT(header[2], 16, 2) == 3) ? 1 : 0;
 
 	if (num_verts >= 3)
 	{

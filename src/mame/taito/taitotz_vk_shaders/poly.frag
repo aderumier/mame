@@ -73,7 +73,7 @@ void main()
 		// draw_scanline_noz
 		uint texel = fetch(texture, params0.y, params0.z);
 		uint texel0 = texel & 0xffffu;
-		uint texel1 = texel >> 16;
+		uint texel1 = ((flags & TF_LOW) != 0u) ? texel0 : (texel >> 16);
 		if ((texel0 & 0x8000u) != 0u)
 		{
 			leave();

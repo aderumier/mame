@@ -50,7 +50,8 @@ public:
 	// of a direct polygon (draw_scanline_noz); alpha: the polygon alpha
 	// (bits 0-4, enabled by bit 7); texmode: the object's texture switch
 	// texmode: texture mode (bits 0-1), color in the high half (bit 2),
-	// second texture added (bit 3);
+	// second texture added (bit 3), direct polygon color in the low half
+	// (bit 4);
 	// clip: the view window, in native pixels
 	void triangle(vertex const *v, rectangle const &clip, bool direct, u32 texture, u32 alpha, u32 texmode, u32 fog = 0);
 

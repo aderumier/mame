@@ -30,6 +30,7 @@
 #define TF_DIRECT       0x1000u
 #define TF_UPPER        0x2000u     // mode 0: the color in the high half, the transparency in the low half
 #define TF_ENV          0x4000u     // mode 3: the high half at the second coordinates, added
+#define TF_LOW          0x8000u     // direct: the color in the low half
 
 // the 2D layer over the 3D: 512 x 384 pixels, two per word
 #define OVERLAY_WIDTH   512
