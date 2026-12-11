@@ -37,6 +37,7 @@ enum mn10200_flag
 
 
 DEFINE_DEVICE_TYPE(MN1020012A, mn1020012a_device, "mn1020012a", "Panasonic MN1020012A")
+DEFINE_DEVICE_TYPE(MN1020819, mn1020819_device, "mn1020819", "Panasonic MN1020819")
 
 // internal memory maps
 void mn10200_device::mn1020012a_internal_map(address_map &map)
@@ -58,6 +59,23 @@ mn10200_device::mn10200_device(const machine_config &mconfig, device_type type, 
 mn1020012a_device::mn1020012a_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: mn10200_device(mconfig, MN1020012A, tag, owner, clock, address_map_constructor(FUNC(mn1020012a_device::mn1020012a_internal_map), this))
 { }
+
+// FIXME: the 64K internal mask ROM isn't dumped and not mapped (Taito
+// Power-JC boots from external ROM)
+mn1020819_device::mn1020819_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: mn10200_device(mconfig, MN1020819, tag, owner, clock, address_map_constructor(FUNC(mn1020819_device::mn1020012a_internal_map), this))
+{ }
+
+std::pair<int, int> mn1020819_device::timer_irq(int tmr) const
+{
+	// timers 0 and 1 request in group 2 (bits 0 and 1): the Taito Power-JC
+	// sound program takes its 1ms tick there from timers 0-1 cascaded.
+	// FIXME: the rest of the layout is unverified (group 2 bits 2 and 3 are
+	// presumably the serial 1 transmit and receive interrupts)
+	if (tmr < 2)
+		return { 2, tmr };
+	return mn10200_device::timer_irq(tmr);
+}
 
 
 device_memory_interface::space_config_vector mn10200_device::memory_space_config() const
@@ -413,7 +431,8 @@ int mn10200_device::timer_tick_simple(int tmr)
 	else
 	{
 		// trigger irq
-		m_icrl[1 + (tmr >> 2)] |= (1 << (4 + (tmr & 3)));
+		auto const [group, bit] = timer_irq(tmr);
+		m_icrl[group] |= 1 << (4 + bit);
 		m_possible_irq = true;
 
 		return 0;

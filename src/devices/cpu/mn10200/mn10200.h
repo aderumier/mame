@@ -53,6 +53,9 @@ protected:
 	// construction/destruction
 	mn10200_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, address_map_constructor program);
 
+	// interrupt group and request bit of each 8-bit timer underflow
+	virtual std::pair<int, int> timer_irq(int tmr) const { return { 1 + (tmr >> 2), tmr & 3 }; }
+
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
@@ -193,7 +196,18 @@ public:
 
 
 
+class mn1020819_device : public mn10200_device
+{
+public:
+	mn1020819_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+
+protected:
+	virtual std::pair<int, int> timer_irq(int tmr) const override;
+};
+
+
 DECLARE_DEVICE_TYPE(MN1020012A, mn1020012a_device)
+DECLARE_DEVICE_TYPE(MN1020819, mn1020819_device)
 
 
 #endif // MAME_CPU_MN10200_MN10200_H
