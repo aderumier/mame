@@ -242,6 +242,13 @@ static const struct {
 };
 static constexpr u8 NUM_MASKABLE_IRQS = sizeof(tmp95c063_irq_vector_map) / 3;
 
+// prescaler outputs: phiT1 = 8/fc, phiT4 = 32/fc, phiT16 = 128/fc,
+// phiT256 = 2048/fc
+static constexpr int PRESCALE_T1   = 3;
+static constexpr int PRESCALE_T4   = 5;
+static constexpr int PRESCALE_T16  = 7;
+static constexpr int PRESCALE_T256 = 11;
+
 void tmp95c063_device::tlcs900_handle_timers()
 {
 	// TODO: implement timers 4-7
@@ -260,13 +267,13 @@ void tmp95c063_device::tlcs900_handle_timers()
 		case 0x00:  /* TIO */
 			break;
 		case 0x01:  /* T1 */
-			m_timer_change[0] += (m_timer_pre >> 7) - (old_pre >> 7);
+			m_timer_change[0] += (m_timer_pre >> PRESCALE_T1) - (old_pre >> PRESCALE_T1);
 			break;
 		case 0x02:  /* T4 */
-			m_timer_change[0] += (m_timer_pre >> 9) - (old_pre >> 9);
+			m_timer_change[0] += (m_timer_pre >> PRESCALE_T4) - (old_pre >> PRESCALE_T4);
 			break;
 		case 0x03:  /* T16 */
-			m_timer_change[0] += (m_timer_pre >> 11) - (old_pre >> 11);
+			m_timer_change[0] += (m_timer_pre >> PRESCALE_T16) - (old_pre >> PRESCALE_T16);
 			break;
 		}
 
@@ -298,13 +305,13 @@ void tmp95c063_device::tlcs900_handle_timers()
 		case 0x00:  /* TO0TRG */
 			break;
 		case 0x01:  /* T1 */
-			m_timer_change[1] += (m_timer_pre >> 7) - (old_pre >> 7);
+			m_timer_change[1] += (m_timer_pre >> PRESCALE_T1) - (old_pre >> PRESCALE_T1);
 			break;
 		case 0x02:  /* T16 */
-			m_timer_change[1] += (m_timer_pre >> 11) - (old_pre >> 11);
+			m_timer_change[1] += (m_timer_pre >> PRESCALE_T16) - (old_pre >> PRESCALE_T16);
 			break;
 		case 0x03:  /* T256 */
-			m_timer_change[1] += (m_timer_pre >> 15) - (old_pre >> 15);
+			m_timer_change[1] += (m_timer_pre >> PRESCALE_T256) - (old_pre >> PRESCALE_T256);
 			break;
 		}
 
@@ -337,13 +344,13 @@ void tmp95c063_device::tlcs900_handle_timers()
 		{
 		case 0x00:  /* invalid */
 		case 0x01:  /* T1 */
-			m_timer_change[2] += (m_timer_pre >> 7) - (old_pre >> 7);
+			m_timer_change[2] += (m_timer_pre >> PRESCALE_T1) - (old_pre >> PRESCALE_T1);
 			break;
 		case 0x02:  /* T4 */
-			m_timer_change[2] += (m_timer_pre >> 9) - (old_pre >> 9);
+			m_timer_change[2] += (m_timer_pre >> PRESCALE_T4) - (old_pre >> PRESCALE_T4);
 			break;
 		case 0x03:  /* T16 */
-			m_timer_change[2] += (m_timer_pre >> 11) - (old_pre >> 11);
+			m_timer_change[2] += (m_timer_pre >> PRESCALE_T16) - (old_pre >> PRESCALE_T16);
 			break;
 		}
 
@@ -375,13 +382,13 @@ void tmp95c063_device::tlcs900_handle_timers()
 		case 0x00:  /* TO2TRG */
 			break;
 		case 0x01:  /* T1 */
-			m_timer_change[3] += (m_timer_pre >> 7) - (old_pre >> 7);
+			m_timer_change[3] += (m_timer_pre >> PRESCALE_T1) - (old_pre >> PRESCALE_T1);
 			break;
 		case 0x02:  /* T16 */
-			m_timer_change[3] += (m_timer_pre >> 11) - (old_pre >> 11);
+			m_timer_change[3] += (m_timer_pre >> PRESCALE_T16) - (old_pre >> PRESCALE_T16);
 			break;
 		case 0x03:  /* T256 */
-			m_timer_change[3] += (m_timer_pre >> 15) - (old_pre >> 15);
+			m_timer_change[3] += (m_timer_pre >> PRESCALE_T256) - (old_pre >> PRESCALE_T256);
 			break;
 		}
 
