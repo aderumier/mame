@@ -619,15 +619,21 @@ void taitopjc_state::ppc_common_w(offs_t offset, uint64_t data, uint64_t mem_mas
 		m_io_share_ram[address + 1] = (uint16_t)(data >> 16);
 	}
 
-	if (offset == 0x7ff && ACCESSING_BITS_48_63)
+	if (offset == 0x7ff)
 	{
-		if (m_io_share_ram[0xfff] != 0x0000)
-		{
-			LOGMASKED(LOG_PPC_TO_TLCS_COMMANDS, "PPC -> TLCS cmd %04X\n", m_io_share_ram[0xfff]);
-		}
+		// 0xffe: TLCS -> PPC command word, the PPC clears it to acknowledge
+		if (ACCESSING_BITS_48_63)
+			m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
 
-		m_iocpu->set_input_line(TLCS900_INT6, ASSERT_LINE);
-		m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
+		// 0xfff: PPC -> TLCS command word
+		if (ACCESSING_BITS_16_31)
+		{
+			if (m_io_share_ram[0xfff] != 0x0000)
+			{
+				LOGMASKED(LOG_PPC_TO_TLCS_COMMANDS, "PPC -> TLCS cmd %04X\n", m_io_share_ram[0xfff]);
+				m_iocpu->set_input_line(TLCS900_INT6, ASSERT_LINE);
+			}
+		}
 
 		m_maincpu->abort_timeslice();
 	}
