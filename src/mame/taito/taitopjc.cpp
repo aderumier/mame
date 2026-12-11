@@ -293,6 +293,7 @@ G)ame Connector, dual row 50 pins
 #include "emu.h"
 
 #include "tc0780fpa.h"
+#include "tc0780fpa_vk.h"
 
 #include "cpu/mn10200/mn10200.h"
 #include "cpu/powerpc/ppc.h"
@@ -303,6 +304,7 @@ G)ame Connector, dual row 50 pins
 #include "sound/zsg2.h"
 
 #include "emupal.h"
+#include "hires3d.h"
 #include "screen.h"
 #include "speaker.h"
 #include "tilemap.h"
@@ -342,6 +344,7 @@ public:
 		, m_zsg2(*this, "zsg2")
 		, m_volume(*this, "volume")
 		, m_tc0780fpa(*this, "tc0780fpa")
+		, m_screen(*this, "screen")
 		, m_palette(*this, "palette")
 		, m_polyrom(*this, "poly")
 		, m_gfxdecode(*this, "gfxdecode")
@@ -369,6 +372,7 @@ private:
 	required_device<zsg2_device> m_zsg2;
 	required_device<mb87078_device> m_volume;
 	required_device<tc0780fpa_device> m_tc0780fpa;
+	required_device<screen_device> m_screen;
 	required_device<palette_device> m_palette;
 	required_memory_region m_polyrom;
 	required_device<gfxdecode_device> m_gfxdecode;
@@ -403,6 +407,13 @@ private:
 	template <unsigned Offset> TILE_GET_INFO_MEMBER(get_tile_info);
 
 	tilemap_t *m_tilemap[2]{};
+
+	// -hires3d: the 3D at a multiple of the screen resolution, the tilemaps
+	// drawn natively and magnified over it
+	std::unique_ptr<hires3d_output> m_hires;
+	bitmap_ind16 m_hires_ind;       // in software: the frame, indexed
+	bitmap_ind16 m_hires_bottom;    // on the GPU: under the 3D (black)
+	bool screen_update_hires(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 
 	uint32_t m_video_address = 0;
 
@@ -484,6 +495,8 @@ void taitopjc_state::video_start()
 
 	m_palette->basemem().set(m_paletteram, m_paletteram.bytes(), 32, ENDIANNESS_BIG, 4);
 
+	m_hires = std::make_unique<hires3d_output>(*m_screen);
+
 	save_item(NAME(m_video_address));
 	save_item(NAME(m_scroll_x));
 	save_item(NAME(m_scroll_y));
@@ -491,8 +504,65 @@ void taitopjc_state::video_start()
 	machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate(&taitopjc_state::video_exit, this));
 }
 
+bool taitopjc_state::screen_update_hires(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
+{
+	// the tilemaps start from a pen they don't draw, to spot their pixels
+	constexpr uint16_t EMPTY = 0xffff;
+	int const scale = m_hires->scale();
+	rectangle const hclip = m_hires->scaled(cliprect);
+	tc0780fpa_vk *const vk = m_tc0780fpa->vulkan();
+
+	if (vk)
+	{
+		if ((m_hires_bottom.width() != bitmap.width()) || (m_hires_bottom.height() != bitmap.height()))
+			m_hires_bottom.allocate(bitmap.width(), bitmap.height());
+		m_hires_bottom.fill(0, cliprect);
+	}
+	else
+	{
+		if ((m_hires_ind.width() != screen.width() * scale) || (m_hires_ind.height() != screen.height() * scale))
+			m_hires_ind.allocate(screen.width() * scale, screen.height() * scale);
+		m_hires_ind.fill(0, hclip);
+		m_tc0780fpa->draw(m_hires_ind, hclip, scale);
+	}
+
+	bitmap.fill(EMPTY, cliprect);
+	m_tilemap[0]->set_scrollx(m_scroll_x);
+	m_tilemap[0]->set_scrolly(m_scroll_y);
+	m_tilemap[0]->draw(screen, bitmap, cliprect, 0);
+	m_tilemap[1]->draw(screen, bitmap, cliprect, 0);
+
+	if (!vk)
+	{
+		m_hires->upscale_2d(bitmap, m_hires_ind, cliprect, EMPTY);
+		m_hires->indexed_to_frame(m_hires_ind, hclip, *m_palette);
+		m_hires->frame_done(cliprect);
+		return true;
+	}
+
+	// mixed with the 3D on the GPU, the frame shown from the read-back memory
+	bitmap_rgb32 *frame = nullptr;
+	if (vk->mix(m_hires_bottom, bitmap, m_palette->palette()->entry_list_adjusted(), m_palette->entries(), cliprect, screen.visible_area(), frame))
+	{
+		if (frame)
+		{
+			m_hires->use_frame(*frame, [this] () { if (tc0780fpa_vk *const vk = m_tc0780fpa->vulkan()) vk->frame_ready(); }, vk->shared_texture(frame));
+			m_hires->frame_done(cliprect);
+		}
+		return true;
+	}
+
+	// the GPU failed: software from the next update on
+	osd_printf_warning("taitopjc: Vulkan failed, hires3d continues in software\n");
+	m_tc0780fpa->vulkan_failed();
+	return false;
+}
+
 uint32_t taitopjc_state::screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
 {
+	if (m_hires->active() && screen_update_hires(screen, bitmap, cliprect))
+		return 0;
+
 	bitmap.fill(0, cliprect);
 
 	m_tc0780fpa->draw(bitmap, cliprect);
@@ -1103,14 +1173,14 @@ void taitopjc_state::taitopjc(machine_config &config)
 
 	NVRAM(config, "nvram", nvram_device::DEFAULT_ALL_0);
 
-	screen_device &screen(SCREEN(config, "screen"));
+	SCREEN(config, m_screen);
 	// V 0x1be / 0x14 / 0x194 / 0x1a8 / 0x1be
 	// H 0x294 / 0x3f / 0x221 / 0x24c / 0x294
 	// TODO: gets a 56.17 Hz with this, may be off by 1 or 2, verify on PCB, fix display ranges
-	screen.set_raw(XTAL(16'537'000), 660, 0, 482, 446, 0, 384);
-//  screen.set_visarea(0, 479, 0, 383);
-	screen.set_screen_update(FUNC(taitopjc_state::screen_update));
-	screen.set_palette(m_palette);
+	m_screen->set_raw(XTAL(16'537'000), 660, 0, 482, 446, 0, 384);
+//  m_screen->set_visarea(0, 479, 0, 383);
+	m_screen->set_screen_update(FUNC(taitopjc_state::screen_update));
+	m_screen->set_palette(m_palette);
 
 	PALETTE(config, m_palette).set_format(palette_device::xBGR_888, 32768);
 	GFXDECODE(config, m_gfxdecode, m_palette, gfxdecode_device::empty);
