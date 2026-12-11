@@ -14,7 +14,8 @@
      is also present in taitotz.cpp
    - Convert 2d videochip to actual device for the device_memory_interface implications and because it's a
      16-bit i/f (TCG010PJC?)
-   - Hook up remaining sound / Zoom hardware - see /src/sony/taito_zm.cpp for reference
+   - ZFX-2 effects DSP (reverb, chorus) not hooked up: the ZSG-2 effect sends are mixed in dry
+   - Sound CPU serial port 1 (MIDI out, unpopulated on the filter PCB) not emulated
 
 
 PCB layout by Brian Troha, thanks to Luke Morse for photos & verification of parts.
@@ -298,9 +299,12 @@ G)ame Connector, dual row 50 pins
 #include "cpu/tlcs900/tmp95c063.h"
 #include "cpu/tms320c5x/tms320c5x.h"
 #include "machine/nvram.h"
+#include "sound/mb87077.h"
+#include "sound/zsg2.h"
 
 #include "emupal.h"
 #include "screen.h"
+#include "speaker.h"
 #include "tilemap.h"
 
 #include "endianness.h"
@@ -335,6 +339,8 @@ public:
 		, m_iocpu(*this, "iocpu")
 		, m_soundcpu(*this, "mn10200")
 		, m_dsp(*this, "dsp")
+		, m_zsg2(*this, "zsg2")
+		, m_volume(*this, "volume")
 		, m_tc0780fpa(*this, "tc0780fpa")
 		, m_palette(*this, "palette")
 		, m_polyrom(*this, "poly")
@@ -360,6 +366,8 @@ private:
 	required_device<tmp95c063_device> m_iocpu;
 	required_device<cpu_device> m_soundcpu;
 	required_device<cpu_device> m_dsp;
+	required_device<zsg2_device> m_zsg2;
+	required_device<mb87078_device> m_volume;
 	required_device<tc0780fpa_device> m_tc0780fpa;
 	required_device<palette_device> m_palette;
 	required_memory_region m_polyrom;
@@ -381,6 +389,7 @@ private:
 	uint8_t tlcs_sound_r(offs_t offset);
 	void tlcs_sound_w(offs_t offset, uint8_t data);
 	void tlcs_unk_w(offs_t offset, uint16_t data);
+	void volume_changed(offs_t offset, uint8_t data);
 	void tms_dspshare_w(offs_t offset, uint16_t data);
 	uint16_t dsp_rom_r();
 	void dsp_roml_w(uint16_t data);
@@ -401,7 +410,7 @@ private:
 	uint16_t m_scroll_x = 0;
 	uint16_t m_scroll_y = 0;
 
-	uint32_t m_tlcs_sound_ptr = 0;
+	uint8_t m_snd_mbox[0x100]{};    // dual port RAM, I/O CPU <-> sound CPU
 
 	void mn10200_map(address_map &map) ATTR_COLD;
 	void ppc603e_mem(address_map &map) ATTR_COLD;
@@ -842,26 +851,31 @@ void taitopjc_state::tlcs_common_w(offs_t offset, uint8_t data)
 
 uint8_t taitopjc_state::tlcs_sound_r(offs_t offset)
 {
-	if (offset == 0x15)
-	{
-		return m_tlcs_sound_ptr & 0x7f;
-	}
-	else if (offset == 0x17)
-	{
-		return 0x55;
-	}
-	else if (offset >= 0x80 && offset < 0x100)
-	{
-		if (!machine().side_effects_disabled())
-			m_tlcs_sound_ptr++;
-	}
-
-	return 0;
+	return m_snd_mbox[offset];
 }
 
 void taitopjc_state::tlcs_sound_w(offs_t offset, uint8_t data)
 {
 	LOGSOUND("tlcs_sound_w: %08X, %02X\n", offset, data);
+	m_snd_mbox[offset] = data;
+}
+
+void taitopjc_state::volume_changed(offs_t offset, uint8_t data)
+{
+	// MB87078 channels 0 and 1: left and right (the ZSG-2 effect sends
+	// mixed in dry, as the ZFX-2 isn't emulated). Channels 2 and 3 are set
+	// lower, presumably the subwoofer output
+	// HACK: the 4x power amplifier gain is a guess
+	if (offset < 2)
+	{
+		float const gain = m_volume->gain_factor_r(offset) * 4.0f;
+		m_zsg2->set_output_gain(offset, gain);
+		m_zsg2->set_output_gain(2 + offset, gain);
+	}
+	else
+	{
+		LOGSOUND("volume %d = %d%%\n", offset, data);
+	}
 }
 
 void taitopjc_state::tlcs_unk_w(offs_t offset, uint16_t data)
@@ -894,6 +908,7 @@ void taitopjc_state::tlcs900h_mem(address_map &map)
 	map(0x010000, 0x02ffff).ram(); // Work RAM
 	map(0x040000, 0x0400ff).rw(FUNC(taitopjc_state::tlcs_sound_r), FUNC(taitopjc_state::tlcs_sound_w));
 	map(0x044000, 0x045fff).ram().share("nvram");
+	map(0x04c000, 0x04c001).w(m_volume, FUNC(mb87078_device::data_w));
 	map(0x060000, 0x061fff).rw(FUNC(taitopjc_state::tlcs_common_r), FUNC(taitopjc_state::tlcs_common_w));
 	map(0x06c000, 0x06c00f).w(FUNC(taitopjc_state::tlcs_unk_w));
 	map(0xfc0000, 0xffffff).rom().region("iocpu", 0);
@@ -901,7 +916,13 @@ void taitopjc_state::tlcs900h_mem(address_map &map)
 
 void taitopjc_state::mn10200_map(address_map &map)
 {
+	map(0x000000, 0x00fbff).ram();                  // work RAM, internal RAM at 0xf000
+	map(0x040000, 0x0400ff).lrw8(NAME([this] (offs_t offset) { return m_snd_mbox[offset]; }), NAME([this] (offs_t offset, u8 data) { m_snd_mbox[offset] = data; }));
 	map(0x080000, 0x0fffff).rom().region("mn10200", 0);
+	map(0x400000, 0x4007ff).rw(m_zsg2, FUNC(zsg2_device::read), FUNC(zsg2_device::write));
+	map(0x600000, 0x600001).nopw();                 // written once at boot (0x0820), unknown
+	map(0x610000, 0x610001).nopw();                 // written once at boot (0x0003), unknown
+	map(0x800000, 0x87ffff).ram();                  // sound program data; size unverified
 }
 
 
@@ -1015,14 +1036,11 @@ void taitopjc_state::machine_start()
 	m_maincpu->ppcdrc_add_fastram(0x00000000, 0x003fffff, false, m_main_ram);
 
 	save_item(NAME(m_dsp_rom_address));
-	save_item(NAME(m_tlcs_sound_ptr));
+	save_item(NAME(m_snd_mbox));
 }
 
 void taitopjc_state::machine_reset()
 {
-	// halt sound CPU since we don't emulate this yet
-	m_soundcpu->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
-
 	m_maincpu->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
 
 	m_dsp_rom_address = 0;
@@ -1046,6 +1064,7 @@ void taitopjc_state::taitopjc(machine_config &config)
 	m_iocpu->port5_read().set_ioport("INPUTS1");
 	m_iocpu->portd_read().set_ioport("INPUTS2");
 	m_iocpu->porte_read().set_ioport("INPUTS3");
+	m_iocpu->port8_write().set_inputline(m_soundcpu, INPUT_LINE_RESET).bit(0);
 	m_iocpu->an_read<0>().set_ioport("ANALOG1");
 	m_iocpu->an_read<1>().set_ioport("ANALOG2");
 	m_iocpu->an_read<2>().set_ioport("ANALOG3");
@@ -1060,10 +1079,23 @@ void taitopjc_state::taitopjc(machine_config &config)
 	m_dsp->set_addrmap(AS_IO, &taitopjc_state::tms_io_map);
 
 	// MN1020819DA sound CPU
-	MN1020012A(config, m_soundcpu, 25_MHz_XTAL/2); // clock divisor unverified - NOTE: May have 64kB internal ROM
+	// boots from the external ROMs; reset from I/O CPU port 8 bit 0
+	MN1020819(config, m_soundcpu, 25_MHz_XTAL/2); // clock divisor unverified
 	m_soundcpu->set_addrmap(AS_PROGRAM, &taitopjc_state::mn10200_map);
 
 	config.set_maximum_quantum(attotime::from_hz(200000));
+
+	SPEAKER(config, "speaker", 2).front();
+	ZSG2(config, m_zsg2, 25_MHz_XTAL);
+	// outputs 0 and 1 are the reverb and chorus sends to the ZFX-2 (not
+	// emulated), 2 and 3 the direct left and right
+	m_zsg2->add_route(2, "speaker", 1.0, 0);
+	m_zsg2->add_route(3, "speaker", 1.0, 1);
+	m_zsg2->add_route(0, "speaker", 0.3, 0);
+	m_zsg2->add_route(1, "speaker", 0.3, 1);
+
+	MB87078(config, m_volume);
+	m_volume->gain_changed().set(FUNC(taitopjc_state::volume_changed));
 
 	NVRAM(config, "nvram", nvram_device::DEFAULT_ALL_0);
 
@@ -1085,12 +1117,6 @@ void taitopjc_state::taitopjc(machine_config &config)
 
 void taitopjc_state::init_optiger()
 {
-	uint8_t *rom = (uint8_t*)memregion("iocpu")->base();
-
-	// HACK: skip sound check
-	rom[BYTE_XOR_LE(0x217)] = 0x00;
-	rom[BYTE_XOR_LE(0x218)] = 0x00;
-
 #if 0
 	uint32_t *mr = (uint32_t*)memregion("maindata")->base();
 	//mr[(0x23a5c^4)/4] = 0x60000000;
@@ -1133,7 +1159,7 @@ ROM_START( optiger ) // Ver 2.14 O
 	ROM_LOAD16_WORD_SWAP( "e63-11.ic5", 0x800000, 0x400000, CRC(2293d9f8) SHA1(16adaa0523168ee63a7a34b29622c623558fdd82) ) // PCB silkscreened IC5 (POLY2)    23C32000
 	// IC6 (POLY3) is not populated
 
-	ROM_REGION( 0x800000, "sound_data", 0 ) // mask ROMs - Zoom ZSG-2 samples
+	ROM_REGION32_LE( 0x800000, "zsg2", 0 ) // mask ROMs - Zoom ZSG-2 samples
 	ROM_LOAD( "e63-23.ic36", 0x000000, 0x200000, CRC(d69e196e) SHA1(f738bb9e1330f6dabb5e0f0378a1a8eb48a4fa40) ) // PCB silkscreened IC36 (WD0)    23C16000
 	ROM_LOAD( "e63-24.ic37", 0x200000, 0x200000, CRC(cd55f17b) SHA1(08f847ef2fd592dbaf63ef9e370cdf1f42012f74) ) // PCB silkscreened IC37 (WD1)    23C16000
 	ROM_LOAD( "e63-25.ic38", 0x400000, 0x200000, CRC(bd35bdac) SHA1(5cde6c1a6b74659507b31fcb88257e65f230bfe2) ) // PCB silkscreened IC38 (WD2)    23C16000
@@ -1182,7 +1208,7 @@ ROM_START( optigera ) // Ver 2.10 O
 	ROM_LOAD16_WORD_SWAP( "e63-11.ic5", 0x800000, 0x400000, CRC(2293d9f8) SHA1(16adaa0523168ee63a7a34b29622c623558fdd82) ) // PCB silkscreened IC5 (POLY2)    23C32000
 	// IC6 (POLY3) is not populated
 
-	ROM_REGION( 0x800000, "sound_data", 0 ) // mask ROMs - Zoom ZSG-2 samples
+	ROM_REGION32_LE( 0x800000, "zsg2", 0 ) // mask ROMs - Zoom ZSG-2 samples
 	ROM_LOAD( "e63-23.ic36", 0x000000, 0x200000, CRC(d69e196e) SHA1(f738bb9e1330f6dabb5e0f0378a1a8eb48a4fa40) ) // PCB silkscreened IC36 (WD0)    23C16000
 	ROM_LOAD( "e63-24.ic37", 0x200000, 0x200000, CRC(cd55f17b) SHA1(08f847ef2fd592dbaf63ef9e370cdf1f42012f74) ) // PCB silkscreened IC37 (WD1)    23C16000
 	ROM_LOAD( "e63-25.ic38", 0x400000, 0x200000, CRC(bd35bdac) SHA1(5cde6c1a6b74659507b31fcb88257e65f230bfe2) ) // PCB silkscreened IC38 (WD2)    23C16000
@@ -1231,7 +1257,7 @@ ROM_START( optigerj ) // ver 2.09 J
 	ROM_LOAD16_WORD_SWAP( "e63-11.ic5", 0x800000, 0x400000, CRC(2293d9f8) SHA1(16adaa0523168ee63a7a34b29622c623558fdd82) ) // PCB silkscreened IC5 (POLY2)    23C32000
 	// IC6 (POLY3) is not populated
 
-	ROM_REGION( 0x800000, "sound_data", 0 ) // mask ROMs - Zoom ZSG-2 samples
+	ROM_REGION32_LE( 0x800000, "zsg2", 0 ) // mask ROMs - Zoom ZSG-2 samples
 	ROM_LOAD( "e63-23.ic36", 0x000000, 0x200000, CRC(d69e196e) SHA1(f738bb9e1330f6dabb5e0f0378a1a8eb48a4fa40) ) // PCB silkscreened IC36 (WD0)    23C16000
 	ROM_LOAD( "e63-24.ic37", 0x200000, 0x200000, CRC(cd55f17b) SHA1(08f847ef2fd592dbaf63ef9e370cdf1f42012f74) ) // PCB silkscreened IC37 (WD1)    23C16000
 	ROM_LOAD( "e63-25.ic38", 0x400000, 0x200000, CRC(bd35bdac) SHA1(5cde6c1a6b74659507b31fcb88257e65f230bfe2) ) // PCB silkscreened IC38 (WD2)    23C16000
@@ -1280,7 +1306,7 @@ ROM_START( optigersm ) // Second Mission ver 2.02 J (build date shows 1999 but s
 	ROM_LOAD16_WORD_SWAP( "e63-11.ic5", 0x800000, 0x400000, CRC(2293d9f8) SHA1(16adaa0523168ee63a7a34b29622c623558fdd82) ) // PCB silkscreened IC5 (POLY2)    23C32000
 	// IC6 (POLY3) is not populated
 
-	ROM_REGION( 0x800000, "sound_data", 0 ) // mask ROMs - Zoom ZSG-2 samples
+	ROM_REGION32_LE( 0x800000, "zsg2", 0 ) // mask ROMs - Zoom ZSG-2 samples
 	ROM_LOAD( "e63-23.ic36", 0x000000, 0x200000, CRC(d69e196e) SHA1(f738bb9e1330f6dabb5e0f0378a1a8eb48a4fa40) ) // PCB silkscreened IC36 (WD0)    23C16000
 	ROM_LOAD( "e63-24.ic37", 0x200000, 0x200000, CRC(cd55f17b) SHA1(08f847ef2fd592dbaf63ef9e370cdf1f42012f74) ) // PCB silkscreened IC37 (WD1)    23C16000
 	ROM_LOAD( "e63-25.ic38", 0x400000, 0x200000, CRC(bd35bdac) SHA1(5cde6c1a6b74659507b31fcb88257e65f230bfe2) ) // PCB silkscreened IC38 (WD2)    23C16000
@@ -1298,7 +1324,7 @@ ROM_END
 } // anonymous namespace
 
 
-GAME( 1998, optiger,   0,       taitopjc, taitopjc, taitopjc_state, init_optiger, ROT0, "Taito", "Operation Tiger (Ver 2.14 O)",                MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_TIMING | MACHINE_NO_SOUND ) // Operation Tiger Ver 2.14 O, Oct  5 1998  13:58:13
-GAME( 1998, optigera,  optiger, taitopjc, taitopjc, taitopjc_state, init_optiger, ROT0, "Taito", "Operation Tiger (Ver 2.10 O)",                MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_TIMING | MACHINE_NO_SOUND ) // Operation Tiger Ver 2.10 O, Sep 19 1998  14:06:18
-GAME( 1998, optigerj,  optiger, taitopjc, taitopjc, taitopjc_state, init_optiger, ROT0, "Taito", "Operation Tiger (Ver 2.09 J)",                MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_TIMING | MACHINE_NO_SOUND ) // Operation Tiger Ver 2.09 J, Sep 12 1998  19:28:59
-GAME( 1998, optigersm, 0,       taitopjc, taitopjc, taitopjc_state, init_optiger, ROT0, "Taito", "Operation Tiger Second Mission (Ver 2.02 J)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_TIMING | MACHINE_NO_SOUND ) // Operation Tiger Ver 2.02 J, Second Mission, Feb 16 1999  14:23:36
+GAME( 1998, optiger,   0,       taitopjc, taitopjc, taitopjc_state, init_optiger, ROT0, "Taito", "Operation Tiger (Ver 2.14 O)",                MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_TIMING | MACHINE_IMPERFECT_SOUND ) // Operation Tiger Ver 2.14 O, Oct  5 1998  13:58:13
+GAME( 1998, optigera,  optiger, taitopjc, taitopjc, taitopjc_state, init_optiger, ROT0, "Taito", "Operation Tiger (Ver 2.10 O)",                MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_TIMING | MACHINE_IMPERFECT_SOUND ) // Operation Tiger Ver 2.10 O, Sep 19 1998  14:06:18
+GAME( 1998, optigerj,  optiger, taitopjc, taitopjc, taitopjc_state, init_optiger, ROT0, "Taito", "Operation Tiger (Ver 2.09 J)",                MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_TIMING | MACHINE_IMPERFECT_SOUND ) // Operation Tiger Ver 2.09 J, Sep 12 1998  19:28:59
+GAME( 1998, optigersm, 0,       taitopjc, taitopjc, taitopjc_state, init_optiger, ROT0, "Taito", "Operation Tiger Second Mission (Ver 2.02 J)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_TIMING | MACHINE_IMPERFECT_SOUND ) // Operation Tiger Ver 2.02 J, Second Mission, Feb 16 1999  14:23:36
